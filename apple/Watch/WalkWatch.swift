@@ -46,6 +46,13 @@ import WatchConnectivity
                     Detail(answer: answer, queue: queue)
                 }
             }
+            .onOpenURL { url in
+                guard url.scheme == "walk" else { return }
+                Task {
+                    await queue.sync()
+                    queue.openQueue()
+                }
+            }
             .onChange(of: phase, initial: true) { _, value in queue.setActive(value == .active) }
             .task(id: phase) {
                 guard phase == .active else { return }
