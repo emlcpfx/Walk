@@ -22,3 +22,22 @@ enum ReplyCommand {
         return transcript[..<command.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
     }
 }
+
+#if os(watchOS)
+enum WatchVoiceCommand: Equatable {
+    case send(String)
+    case next
+    case stop
+
+    init?(transcript: String) {
+        let words = transcript.lowercased().split { !$0.isLetter && !$0.isNumber }
+        switch words {
+        case ["next"]: self = .next
+        case ["stop"], ["ok", "stop"], ["okay", "stop"]: self = .stop
+        default:
+            guard let message = ReplyCommand.strip(from: transcript), !message.isEmpty else { return nil }
+            self = .send(message)
+        }
+    }
+}
+#endif

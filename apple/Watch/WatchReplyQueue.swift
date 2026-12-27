@@ -17,6 +17,7 @@ import UserNotifications
     private var editing = false
     private var sending = false
     private var advancing = false
+    private var paused = false
     private(set) var answers: [Answer] = []
     private(set) var error: String?
     private(set) var canEnableNotifications = false
@@ -65,13 +66,21 @@ import UserNotifications
         saved.ready.removeAll { $0.id == answer.id }
         if wasFirst || path.last?.id == answer.id { speaker.stop() }
         save()
+        paused = false
         advancing = true
         playNextIfReady()
     }
 
     func openQueue() {
+        paused = false
         advancing = true
         playNextIfReady()
+    }
+
+    func pausePlayback() {
+        paused = true
+        advancing = false
+        speaker.stop()
     }
 
     func sync() async {
@@ -144,8 +153,7 @@ import UserNotifications
 
     private func showNotificationReply(_ id: String) {
         guard let first = saved.ready.first, saved.ready.contains(where: { $0.id == id }) else { return }
-        if path.last?.id != first.id { advancing = true }
-        playNextIfReady()
+        if paused || path.last?.id != first.id { openQueue() }
     }
 
     private func enqueue(_ answer: Answer) async {
@@ -171,7 +179,7 @@ import UserNotifications
     }
 
     private func playNextIfReady() {
-        guard active, advancing, !editing, !sending, let next = ready.first else { return }
+        guard active, advancing, !paused, !editing, !sending, let next = ready.first else { return }
         advancing = false
         path = [next]
         speaker.play(next.id)

@@ -8,13 +8,15 @@ import OSLog
     private var session: UUID?
     private var listening: Task<Void, Never>?
     private var expiry: Task<Void, Never>?
+    private var commandConfirmation: Task<Void, Never>?
+    private var pendingCommand: WatchVoiceCommand?
     private var engine: AVAudioEngine?
     private(set) var transcript = ""
     private(set) var error: String?
     var isListening: Bool { session != nil }
     var isRecording: Bool { engine != nil }
 
-    func start(onSend: @escaping (String) -> Void) {
+    func start(onCommand: @escaping (WatchVoiceCommand) -> Void) {
         guard !isListening else { return }
         let id = UUID()
         session = id
@@ -46,12 +48,16 @@ import OSLog
                     let result = try await update(.init(action: .audio, session: id, audio: bytes))
                     try Task.checkCancellation()
                     transcript = result.transcript
-                    if let message = ReplyCommand.strip(from: transcript), !message.isEmpty {
-                        transcript = ""
-                        stop()
-                        onSend(message)
+                    let command = WatchVoiceCommand(transcript: transcript)
+                    if case .send(let message) = command {
+                        finish(.send(message), onCommand: onCommand)
                         return
                     }
+                    if let command, result.finished {
+                        finish(command, onCommand: onCommand)
+                        return
+                    }
+                    confirmStandalone(command, onCommand: onCommand)
                     if result.finished {
                         error = result.error ?? (transcript.isEmpty ? "No speech was recognized. Try system dictation." : nil)
                         break
@@ -78,6 +84,9 @@ import OSLog
         session = nil
         expiry?.cancel()
         expiry = nil
+        commandConfirmation?.cancel()
+        commandConfirmation = nil
+        pendingCommand = nil
         listening?.cancel()
         listening = nil
         if let engine {
@@ -89,6 +98,24 @@ import OSLog
         Task {
             _ = try? await Link.shared.dictation(.init(action: .stop, session: id))
         }
+    }
+
+    private func confirmStandalone(_ command: WatchVoiceCommand?, onCommand: @escaping (WatchVoiceCommand) -> Void) {
+        guard command != pendingCommand else { return }
+        commandConfirmation?.cancel()
+        pendingCommand = command
+        guard let command else { return }
+        commandConfirmation = Task {
+            do { try await Task.sleep(for: .milliseconds(850)) }
+            catch { return }
+            finish(command, onCommand: onCommand)
+        }
+    }
+
+    private func finish(_ command: WatchVoiceCommand, onCommand: (WatchVoiceCommand) -> Void) {
+        transcript = ""
+        stop()
+        onCommand(command)
     }
 
     private func update(_ packet: DictationPacket) async throws -> DictationUpdate {

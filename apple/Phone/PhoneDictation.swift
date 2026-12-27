@@ -72,6 +72,7 @@ import UIKit
         update = DictationUpdate()
         self.recognizer = recognizer
         let request = Self.makeRequest(allowsSendCommand: true)
+        request.contextualStrings += ["next", "stop", "OK stop"]
         self.request = request
         recognition = recognizer.recognitionTask(with: request) { [weak self] result, error in
             let transcript = result?.bestTranscription.formattedString

@@ -295,7 +295,7 @@ struct Detail: View {
                     if !dictation.isRecording {
                         ProgressView("Starting dictation…")
                     } else {
-                        Text(dictation.transcript.isEmpty ? "Speak, then say “send reply”." : dictation.transcript)
+                        Text(dictation.transcript.isEmpty ? "Say a reply, then “send reply”. Or say “next” or “stop”." : dictation.transcript)
                             .font(.caption)
                     }
                 } else {
@@ -304,10 +304,10 @@ struct Detail: View {
                             .accessibilityAddTraits(.updatesFrequently)
                     }
                     Button("Dictate reply", systemImage: "mic", action: startLiveReply)
-                        .disabled(sending || queue.isWaiting(in: answer.session))
+                        .disabled(sending)
                     Button("System dictation", action: dictateReply)
                         .font(.caption)
-                        .disabled(sending || queue.isWaiting(in: answer.session))
+                        .disabled(sending)
                     Button(typing ? "Hide text entry" : "Type or edit reply", systemImage: "keyboard") {
                         typing.toggle()
                     }.font(.caption)
@@ -379,10 +379,7 @@ struct Detail: View {
     @MainActor private func startLiveReply() {
         speaker.stop()
         status = ""
-        dictation.start { message in
-            draft = message
-            Task { await send() }
-        }
+        dictation.start(onCommand: handle)
     }
 
     @MainActor private func dictateReply() {
@@ -402,16 +399,36 @@ struct Detail: View {
     @MainActor private func acceptDictation(_ text: String) {
         let transcript = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !transcript.isEmpty else { return }
-        guard let message = ReplyCommand.strip(from: transcript) else {
-            draft = transcript
+        if let command = WatchVoiceCommand(transcript: transcript) {
+            handle(command)
             return
         }
-        guard !message.isEmpty else {
+        if ReplyCommand.strip(from: transcript) != nil {
             status = "Dictate a message before saying “send reply”."
             return
         }
-        draft = message
-        Task { await send() }
+        draft = transcript
+    }
+
+    @MainActor private func handle(_ command: WatchVoiceCommand) {
+        switch command {
+        case .send(let message):
+            draft = message
+            if queue.isWaiting(in: answer.session) {
+                status = "Your previous reply is still being processed. This draft is saved here."
+                return
+            }
+            Task { await send() }
+        case .next:
+            draft = ""
+            typing = false
+            queue.advance(after: answer)
+            queue.setEditing(false)
+            status = queue.ready.isEmpty ? "No more replies in Queue." : ""
+        case .stop:
+            queue.pausePlayback()
+            status = "Playback paused."
+        }
     }
 
     @MainActor func send() async {

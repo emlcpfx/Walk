@@ -27,7 +27,7 @@ Run `xcrun devicectl list devices` to find the device ID. To install the Watch c
 
 Open Walk and tap **Ask Walk** for the project-free conversation. For live dictation, allow speech recognition and microphone access when prompted. You can grant iPhone speech recognition for Watch use from **Enable Watch dictation** on the iPhone home screen.
 
-On Watch, leave Walk open to hear new bridge replies automatically. New replies wait in **Queue**. Tap **Dictate reply**, speak, then say **“send reply”** to send and move to the next queued reply. Text entry and system dictation are available as backups.
+On Watch, leave Walk open to hear new bridge replies automatically. New replies wait in **Queue**. Tap **Dictate reply**, speak, then say **“send reply”** to send and move to the next queued reply. While the microphone is open, say **“Next”** on its own to skip, or **“Stop”** or **“OK Stop”** to pause playback and keep the reply in your queue. Text entry and system dictation are available as backups.
 
 On the Watch home screen in Walk, tap **Enable reply notifications** and allow alerts. While Walk is offscreen, the paired iPhone can relay new replies and the Watch can show a notification. Delivery depends on device connectivity and when iOS and watchOS grant background refresh time. Tap the notification to open the queue and start playback.
 
