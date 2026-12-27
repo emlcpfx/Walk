@@ -9,11 +9,19 @@ import SwiftUI
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var recognition: SFSpeechRecognitionTask?
     private var expiry: Task<Void, Never>?
+    private var quietExpiry: Task<Void, Never>?
+    private var commandConfirmation: Task<Void, Never>?
+    private var pendingCommand: WatchVoiceCommand?
     private(set) var error: String?
     var isListening: Bool { session != nil }
     var isRecording: Bool { engine != nil }
 
-    func start(updating text: Binding<String>, onSend: (() -> Void)?) async {
+    func start(
+        updating text: Binding<String>,
+        automatic: Bool = false,
+        onSend: (() -> Void)?,
+        onCommand: ((WatchVoiceCommand) -> Void)? = nil
+    ) async {
         guard !isListening else { return }
         let id = UUID()
         session = id
@@ -28,7 +36,10 @@ import SwiftUI
             }
             guard session == id else { return }
             let recognizer = try PhoneDictation.makeRecognizer()
-            let request = PhoneDictation.makeRequest(allowsSendCommand: onSend != nil)
+            let request = PhoneDictation.makeRequest(allowsSendCommand: onSend != nil || onCommand != nil)
+            if onCommand != nil {
+                request.contextualStrings += ["next", "stop", "OK stop"]
+            }
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playAndRecord, mode: .default)
             try audio.setActive(true)
@@ -49,16 +60,46 @@ import SwiftUI
                 Task { @MainActor in
                     guard let self, self.session == id else { return }
                     if let recognized {
-                        if let onSend, let message = ReplyCommand.strip(from: recognized), !message.isEmpty {
-                            text.wrappedValue = message
-                            self.stop()
-                            onSend()
-                            return
+                        if let command = WatchVoiceCommand(transcript: recognized) {
+                            if case .send(let message) = command {
+                                self.commandConfirmation?.cancel()
+                                self.commandConfirmation = nil
+                                self.pendingCommand = nil
+                                text.wrappedValue = message
+                                self.stop()
+                                if let onCommand {
+                                    onCommand(.send(message))
+                                } else {
+                                    onSend?()
+                                }
+                                return
+                            }
+                            if let onCommand {
+                                self.confirmStandalone(command, text: text, onCommand: onCommand)
+                                text.wrappedValue = recognized
+                                if !finished { return }
+                            }
+                        } else {
+                            self.commandConfirmation?.cancel()
+                            self.commandConfirmation = nil
+                            self.pendingCommand = nil
                         }
                         text.wrappedValue = recognized
                     }
                     if finished {
-                        if error != nil, text.wrappedValue.isEmpty { self.error = "No speech was recognized. Try again or type instead." }
+                        if let onCommand, let command = WatchVoiceCommand(transcript: text.wrappedValue) {
+                            if case .send(let message) = command {
+                                text.wrappedValue = message
+                            } else {
+                                text.wrappedValue = ""
+                            }
+                            self.stop()
+                            onCommand(command)
+                            return
+                        }
+                        if error != nil, text.wrappedValue.isEmpty, !automatic {
+                            self.error = "No speech was recognized. Try again or type instead."
+                        }
                         self.stop()
                     }
                 }
@@ -69,6 +110,15 @@ import SwiftUI
                 catch { return }
                 if session == id { stop() }
             }
+            if automatic {
+                quietExpiry = Task {
+                    do { try await Task.sleep(for: .seconds(20)) }
+                    catch { return }
+                    if session == id && text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        stop()
+                    }
+                }
+            }
         } catch {
             guard session == id else { return }
             self.error = error.localizedDescription
@@ -76,10 +126,34 @@ import SwiftUI
         }
     }
 
+    private func confirmStandalone(
+        _ command: WatchVoiceCommand,
+        text: Binding<String>,
+        onCommand: @escaping (WatchVoiceCommand) -> Void
+    ) {
+        guard command != pendingCommand else { return }
+        commandConfirmation?.cancel()
+        pendingCommand = command
+        let id = session
+        commandConfirmation = Task {
+            do { try await Task.sleep(for: .milliseconds(850)) }
+            catch { return }
+            guard session == id else { return }
+            text.wrappedValue = ""
+            stop()
+            onCommand(command)
+        }
+    }
+
     func stop() {
         session = nil
         expiry?.cancel()
         expiry = nil
+        quietExpiry?.cancel()
+        quietExpiry = nil
+        commandConfirmation?.cancel()
+        commandConfirmation = nil
+        pendingCommand = nil
         if let engine {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
@@ -103,16 +177,24 @@ import SwiftUI
     @Binding var text: String
     let onStart: (() -> Void)?
     let onSend: (() -> Void)?
+    let onCommand: ((WatchVoiceCommand) -> Void)?
     @State private var capture: PhoneVoiceCapture
     @State private var typing = false
     @Environment(\.scenePhase) private var scenePhase
 
-    init(title: String, text: Binding<String>, onStart: (() -> Void)? = nil,
-         onSend: (() -> Void)? = nil, capture: PhoneVoiceCapture? = nil) {
+    init(
+        title: String,
+        text: Binding<String>,
+        onStart: (() -> Void)? = nil,
+        onSend: (() -> Void)? = nil,
+        onCommand: ((WatchVoiceCommand) -> Void)? = nil,
+        capture: PhoneVoiceCapture? = nil
+    ) {
         self.title = title
         _text = text
         self.onStart = onStart
         self.onSend = onSend
+        self.onCommand = onCommand
         _capture = State(initialValue: capture ?? PhoneVoiceCapture())
     }
 
@@ -125,17 +207,20 @@ import SwiftUI
                 } else {
                     typing = false
                     onStart?()
-                    Task { await capture.start(updating: $text, onSend: onSend) }
+                    Task { await capture.start(updating: $text, onSend: onSend, onCommand: onCommand) }
                 }
             }
             .buttonStyle(.borderedProminent)
             if capture.isListening && !capture.isRecording { ProgressView("Starting dictation…") }
-            if capture.isRecording && onSend != nil { Text("Say “send reply” to send.").font(.caption) }
+            if capture.isRecording && (onSend != nil || onCommand != nil) {
+                Text(onCommand != nil ? "Say “send reply”, “next”, or “stop”." : "Say “send reply” to send.")
+                    .font(.caption)
+            }
             if let error = capture.error { Text(error).font(.caption) }
             if !typing && !text.isEmpty { Text(text) }
             if !capture.isListening {
                 DisclosureGroup("Type or edit", isExpanded: $typing) {
-                    TextField(title, text: $text, axis: onSend == nil ? .horizontal : .vertical)
+                    TextField(title, text: $text, axis: (onSend == nil && onCommand == nil) ? .horizontal : .vertical)
                 }
             }
         }

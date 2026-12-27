@@ -29,7 +29,6 @@ enum ReplyCommand {
     }
 }
 
-#if os(watchOS)
 enum WatchVoiceCommand: Equatable {
     case send(String)
     case next
@@ -46,4 +45,3 @@ enum WatchVoiceCommand: Equatable {
         }
     }
 }
-#endif

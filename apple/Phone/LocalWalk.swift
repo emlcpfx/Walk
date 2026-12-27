@@ -137,6 +137,7 @@ struct LocalWalkView: View {
     @State private var voice = PhoneVoiceCapture()
     @State private var draft = ""
     @State private var error = ""
+    @State private var isVisible = false
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -209,7 +210,26 @@ struct LocalWalkView: View {
             .toolbar { Button("Done") { dismiss() } }
         }
         .task { SiriConversation.useLocal() }
-        .onDisappear { speaker.stop() }
+        .onAppear { isVisible = true }
+        .onDisappear {
+            isVisible = false
+            voice.stop()
+            speaker.stop()
+        }
+        .onChange(of: speaker.finishedSequence) { _, _ in
+            guard isVisible, !WatchPresence.shared.isActiveOnWrist,
+                  let finishedID = speaker.lastFinishedID,
+                  walk.messages.contains(where: { $0.id == finishedID }) else { return }
+            Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+                guard isVisible, !WatchPresence.shared.isActiveOnWrist,
+                      !speaker.isPlaying, !speaker.isPreparing,
+                      !voice.isListening, !walk.responding,
+                      draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                await voice.start(updating: $draft, automatic: true, onSend: { Task { await send() } })
+            }
+        }
     }
 
     @ViewBuilder

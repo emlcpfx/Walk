@@ -165,6 +165,13 @@ struct Inbox: View {
     @State private var isVisible = false
     @State private var status = ""
     @State private var loading = false
+    @State private var autoplayQueue: [Answer] = []
+    @State private var currentCard: Answer?
+    @State private var quickDraft = ""
+    @State private var quickSending = false
+    @State private var quickStatus = ""
+    @State private var quickRequestID = UUID().uuidString
+    @State private var voice = PhoneVoiceCapture()
     private var speaker = AnswerSpeaker.shared
     @Environment(\.scenePhase) private var scenePhase
 
@@ -183,28 +190,77 @@ struct Inbox: View {
 
     var body: some View {
         List {
-            if let playingID = speaker.selectedID,
-               let current = answers.first(where: { $0.id == playingID }),
-               (speaker.isPreparing || speaker.isPlaying || speaker.isPaused || speaker.error != nil) {
+            if let current = currentCard ?? answers.first(where: { $0.id == speaker.selectedID }),
+               (speaker.isPreparing || speaker.isPlaying || speaker.isPaused || speaker.error != nil
+                || voice.isListening || quickSending || !autoplayQueue.isEmpty || !quickStatus.isEmpty) {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Image(systemName: speaker.error != nil ? "exclamationmark.triangle.fill" : (speaker.isPlaying ? "waveform" : (speaker.isPaused ? "pause.circle" : "clock")))
-                                .foregroundStyle(speaker.error != nil ? .orange : .accentColor)
-                            Text(speaker.error != nil ? "Audio blocked" : (speaker.isPreparing ? "Preparing Kokoro audio…" : (speaker.isPlaying ? "Playing latest reply" : "Reply paused")))
+                            Image(systemName: speaker.error != nil ? "exclamationmark.triangle.fill"
+                                  : (voice.isListening ? "mic.fill"
+                                  : (quickSending ? "paperplane.fill"
+                                  : (speaker.isPlaying ? "waveform"
+                                  : (speaker.isPaused ? "pause.circle" : "clock")))))
+                                .foregroundStyle(speaker.error != nil ? .orange : (voice.isListening ? .green : .accentColor))
+                            Text(voice.isListening
+                                 ? (voice.isRecording ? "Listening — say reply + “send reply”, or “next”" : "Starting mic…")
+                                 : (quickSending ? "Sending reply…"
+                                 : (speaker.error != nil ? "Audio blocked"
+                                 : (speaker.isPreparing ? "Preparing Kokoro audio…"
+                                 : (speaker.isPlaying ? "Playing latest reply"
+                                 : (speaker.isPaused ? "Reply paused" : "Ready for reply"))))))
                                 .font(.footnote.weight(.semibold))
                         }
                         Text(current.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        if let error = speaker.error {
-                            Text(error).font(.caption).foregroundStyle(.secondary)
+                        if !quickDraft.isEmpty {
+                            Text(quickDraft).font(.caption)
                         }
-                        HStack {
+                        if !autoplayQueue.isEmpty {
+                            Text("\(autoplayQueue.count) more queued").font(.caption2).foregroundStyle(.secondary)
+                        }
+                        if let error = speaker.error {
+                            Text(error).font(.caption).foregroundStyle(.orange)
+                        } else if !quickStatus.isEmpty {
+                            Text(quickStatus).font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack(spacing: 12) {
+                            Button(voice.isListening ? "Stop mic" : "Dictate",
+                                   systemImage: voice.isListening ? "stop.circle" : "mic") {
+                                if voice.isListening {
+                                    voice.stop()
+                                } else {
+                                    speaker.pause()
+                                    quickStatus = ""
+                                    Task {
+                                        await voice.start(
+                                            updating: $quickDraft,
+                                            automatic: false,
+                                            onSend: { Task { await sendQuickReply(for: current) } },
+                                            onCommand: { handleQuickCommand($0, for: current) }
+                                        )
+                                    }
+                                }
+                            }
+                            .font(.footnote)
+                            .disabled(quickSending)
                             Button(speaker.buttonTitle(for: current.id), systemImage: speaker.buttonIcon(for: current.id)) {
+                                voice.stop()
                                 toggleAudio(for: current)
-                            }.font(.footnote)
+                            }
+                            .font(.footnote)
+                            .disabled(voice.isListening)
                             Button("Replay", systemImage: "arrow.counterclockwise") {
+                                voice.stop()
                                 replayAudio(for: current)
-                            }.font(.footnote)
+                            }
+                            .font(.footnote)
+                            .disabled(voice.isListening)
+                            if !autoplayQueue.isEmpty {
+                                Button("Next", systemImage: "forward.fill") {
+                                    skipToNextQueued()
+                                }
+                                .font(.footnote)
+                            }
                             Spacer()
                             NavigationLink("Open", value: current)
                                 .font(.footnote)
@@ -295,10 +351,110 @@ struct Inbox: View {
             }
         }
         .onAppear { isVisible = true }
-        .onDisappear { isVisible = false }
+        .onDisappear {
+            isVisible = false
+            voice.stop()
+        }
+        .onChange(of: speaker.finishedSequence) { _, _ in
+            guard isVisible, !isCoveredBySheet, scenePhase == .active,
+                  !WatchPresence.shared.isActiveOnWrist,
+                  let target = currentCard,
+                  speaker.lastFinishedID == target.id else { return }
+            Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+                guard isVisible, !isCoveredBySheet, scenePhase == .active,
+                      !WatchPresence.shared.isActiveOnWrist,
+                      currentCard?.id == target.id,
+                      !speaker.isPlaying, !speaker.isPreparing,
+                      !voice.isListening, !quickSending,
+                      quickDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                await voice.start(
+                    updating: $quickDraft,
+                    automatic: true,
+                    onSend: { Task { await sendQuickReply(for: target) } },
+                    onCommand: { handleQuickCommand($0, for: target) }
+                )
+            }
+        }
+    }
+
+    private func advanceInboxQueueIfIdle() {
+        guard isVisible, !isCoveredBySheet, scenePhase == .active,
+              !WatchPresence.shared.isActiveOnWrist,
+              !speaker.isPreparing, !speaker.isPlaying, !speaker.isPaused,
+              !voice.isListening, !quickSending,
+              !autoplayQueue.isEmpty else { return }
+        let next = autoplayQueue.removeFirst()
+        currentCard = next
+        quickDraft = ""
+        quickStatus = ""
+        quickRequestID = UUID().uuidString
+        let desktop = PhoneAPI.base
+        Task {
+            let fullText = (try? await PhoneAPI.fullAnswerText(next.id, on: desktop)) ?? next.body
+            speaker.play(next.id, text: fullText, desktop: desktop, automatic: true)
+        }
+    }
+
+    private func skipToNextQueued() {
+        voice.stop()
+        speaker.stop()
+        quickDraft = ""
+        quickStatus = ""
+        quickRequestID = UUID().uuidString
+        if autoplayQueue.isEmpty {
+            currentCard = nil
+        } else {
+            let next = autoplayQueue.removeFirst()
+            currentCard = next
+            let desktop = PhoneAPI.base
+            Task {
+                let fullText = (try? await PhoneAPI.fullAnswerText(next.id, on: desktop)) ?? next.body
+                speaker.play(next.id, text: fullText, desktop: desktop, automatic: true)
+            }
+        }
+    }
+
+    private func handleQuickCommand(_ command: WatchVoiceCommand, for answer: Answer) {
+        switch command {
+        case .send(let message):
+            quickDraft = message
+            Task { await sendQuickReply(for: answer) }
+        case .next:
+            skipToNextQueued()
+        case .stop:
+            voice.stop()
+            speaker.pause()
+            quickStatus = "Paused."
+        }
+    }
+
+    @MainActor private func sendQuickReply(for answer: Answer) async {
+        let text = quickDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !quickSending, !text.isEmpty else { return }
+        quickSending = true
+        quickStatus = ""
+        defer { quickSending = false }
+        let desktop = PhoneAPI.base
+        do {
+            _ = try await PhoneAPI.request(
+                desktop.appendingPathComponent("api/wrist"),
+                body: ["session_id": answer.session, "message_id": answer.id, "text": text, "request_id": quickRequestID]
+            )
+            quickDraft = ""
+            quickRequestID = UUID().uuidString
+            quickStatus = "Sent."
+            if !autoplayQueue.isEmpty {
+                skipToNextQueued()
+            }
+        } catch {
+            quickStatus = error.localizedDescription
+        }
     }
 
     private func toggleAudio(for answer: Answer) {
+        currentCard = answer
         if speaker.selectedID == answer.id && (speaker.isPreparing || speaker.isPlaying || speaker.isPaused) {
             speaker.toggle(answer.id, text: answer.body, desktop: PhoneAPI.base)
             return
@@ -311,6 +467,7 @@ struct Inbox: View {
     }
 
     private func replayAudio(for answer: Answer) {
+        currentCard = answer
         let desktop = PhoneAPI.base
         Task {
             let fullText = (try? await PhoneAPI.fullAnswerText(answer.id, on: desktop)) ?? answer.body
@@ -328,21 +485,21 @@ struct Inbox: View {
         guard !loading else { return }
         loading = true; defer { loading = false }
         do {
-            let desktop = PhoneAPI.base
             let data = try await Link.shared.request(["action":"inbox"])
             let latest = try JSONDecoder().decode([Answer].self, from: data)
             let incomingIDs = Set(latest.map(\.id))
             if !hasLoadedOnce {
                 hasLoadedOnce = true
                 seenIDs = incomingIDs
-            } else if let newest = latest.first(where: { !seenIDs.contains($0.id) }) {
-                seenIDs.formUnion(incomingIDs)
-                if isVisible && !isCoveredBySheet && !WatchPresence.shared.isActiveOnWrist && scenePhase == .active {
-                    let fullText = (try? await PhoneAPI.fullAnswerText(newest.id, on: desktop)) ?? newest.body
-                    speaker.play(newest.id, text: fullText, desktop: desktop, automatic: true)
-                }
             } else {
+                let unseen = latest.reversed().filter { !seenIDs.contains($0.id) }
                 seenIDs.formUnion(incomingIDs)
+                if !unseen.isEmpty && isVisible && !isCoveredBySheet && !WatchPresence.shared.isActiveOnWrist && scenePhase == .active {
+                    for item in unseen where !autoplayQueue.contains(where: { $0.id == item.id }) && currentCard?.id != item.id {
+                        autoplayQueue.append(item)
+                    }
+                    advanceInboxQueueIfIdle()
+                }
             }
             answers = latest
             status = ""
@@ -364,6 +521,9 @@ struct Inbox: View {
     private(set) var isPlaying = false
     private(set) var isPaused = false
     private(set) var activeRoute = ""
+    private(set) var finishedSequence = 0
+    private(set) var lastFinishedID: String?
+    private(set) var lastFinishedAutomatic = false
     private(set) var error: String?
 
     override init() {
@@ -598,12 +758,20 @@ struct Inbox: View {
         let id = ObjectIdentifier(player)
         Task { @MainActor in
             guard self.player.map(ObjectIdentifier.init) == id else { return }
+            let finishedID = self.selectedID
+            let wasAuto = self.isAutomatic
             self.isPlaying = false
             self.isPaused = false
             self.isAutomatic = false
             self.player = nil
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-            if !flag { self.error = "Kokoro speech audio stopped before it finished." }
+            if flag, let finishedID {
+                self.lastFinishedID = finishedID
+                self.lastFinishedAutomatic = wasAuto
+                self.finishedSequence += 1
+            } else if !flag {
+                self.error = "Kokoro speech audio stopped before it finished."
+            }
         }
     }
 
@@ -698,7 +866,7 @@ struct Detail: View {
                         Text(error).font(.caption).foregroundStyle(.orange)
                             .accessibilityAddTraits(.updatesFrequently)
                     }
-                    Button("Dictate reply", systemImage: "mic", action: startLiveReply)
+                    Button("Dictate reply", systemImage: "mic") { startLiveReply(automatic: false) }
                         .disabled(sending)
                     Button("System dictation", action: dictateReply)
                         .font(.caption)
@@ -779,6 +947,20 @@ struct Detail: View {
         .onChange(of: dictation.isListening || typing || systemDictation || !draft.isEmpty) { _, active in
             queue.setEditing(active)
         }
+        .onChange(of: speaker.finishedSequence) { _, _ in
+            guard speaker.lastFinishedID == answer.id else { return }
+            Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+                guard scenePhase == .active,
+                      queue.path.last?.id == answer.id,
+                      !sending, !typing, !systemDictation, !dictation.isListening,
+                      draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                      !queue.isWaiting(in: answer.session) else { return }
+                WKInterfaceDevice.current().play(.start)
+                startLiveReply(automatic: true)
+            }
+        }
         .task(id: answer.id) { queue.playOpenedAnswer(answer) }
         .task {
             do {
@@ -800,12 +982,12 @@ struct Detail: View {
         }
     }
 
-    @MainActor private func startLiveReply() {
+    @MainActor private func startLiveReply(automatic: Bool = false) {
         speaker.pause()
         status = ""
         failureBanner = ""
         acceptedBanner = ""
-        dictation.start(onCommand: handle)
+        dictation.start(automatic: automatic, onCommand: handle)
     }
 
     @MainActor private func dictateReply() {

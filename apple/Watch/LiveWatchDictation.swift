@@ -42,6 +42,7 @@ private final class PCMBufferQueue: @unchecked Sendable {
     private var session: UUID?
     private var listening: Task<Void, Never>?
     private var expiry: Task<Void, Never>?
+    private var quietExpiry: Task<Void, Never>?
     private var commandConfirmation: Task<Void, Never>?
     private var pendingCommand: WatchVoiceCommand?
     private var engine: AVAudioEngine?
@@ -50,7 +51,7 @@ private final class PCMBufferQueue: @unchecked Sendable {
     var isListening: Bool { session != nil }
     var isRecording: Bool { engine != nil }
 
-    func start(onCommand: @escaping (WatchVoiceCommand) -> Void) {
+    func start(automatic: Bool = false, onCommand: @escaping (WatchVoiceCommand) -> Void) {
         guard !isListening else { return }
         let id = UUID()
         session = id
@@ -75,6 +76,15 @@ private final class PCMBufferQueue: @unchecked Sendable {
                     if session == id {
                         error = "Listening timed out."
                         stop()
+                    }
+                }
+                if automatic {
+                    quietExpiry = Task {
+                        do { try await Task.sleep(for: .seconds(20)) }
+                        catch { return }
+                        if session == id && transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            stop()
+                        }
                     }
                 }
 
@@ -103,7 +113,11 @@ private final class PCMBufferQueue: @unchecked Sendable {
                     }
                     confirmStandalone(command, onCommand: onCommand)
                     if result.finished {
-                        error = result.error ?? (transcript.isEmpty ? "No speech was recognized. Try system dictation." : nil)
+                        if !automatic {
+                            error = result.error ?? (transcript.isEmpty ? "No speech was recognized. Try system dictation." : nil)
+                        } else if !transcript.isEmpty {
+                            error = result.error
+                        }
                         break
                     }
                 }
@@ -128,6 +142,8 @@ private final class PCMBufferQueue: @unchecked Sendable {
         session = nil
         expiry?.cancel()
         expiry = nil
+        quietExpiry?.cancel()
+        quietExpiry = nil
         commandConfirmation?.cancel()
         commandConfirmation = nil
         pendingCommand = nil

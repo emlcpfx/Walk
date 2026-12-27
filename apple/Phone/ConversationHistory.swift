@@ -62,6 +62,8 @@ struct ConversationHistory: View {
     @State private var lastDraftForRequest = ""
     @State private var rows: [Message] = []
     @State private var seenAssistantIDs: Set<String> = []
+    @State private var queuedAutoplay: [Message] = []
+    @State private var isVisible = false
     @State private var executionState: String?
     @State private var pending: Pending?
     @State private var submitting = false
@@ -109,7 +111,7 @@ struct ConversationHistory: View {
                 VStack(alignment: .leading, spacing: 8) {
                     stateBanner
                     PhoneVoiceInput(title: "Dictate reply", text: $draft, onStart: speaker.pause,
-                                    onSend: { Task { await send() } }, capture: voice)
+                                    onSend: { Task { await send() } }, onCommand: handleVoiceCommand, capture: voice)
                         .disabled(pending != nil || !loaded)
                     if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Button(isBlocked ? "Retry reply" : "Send reply", systemImage: "arrow.up.circle") {
@@ -166,11 +168,35 @@ struct ConversationHistory: View {
             }
         }
         .onAppear {
+            isVisible = true
             if !loaded, let current = speaker.selectedID, current != replyTo?.id {
                 speaker.stop()
             }
         }
-        .onDisappear { speaker.stop() }
+        .onDisappear {
+            isVisible = false
+            voice.stop()
+            speaker.stop()
+        }
+        .onChange(of: speaker.finishedSequence) { _, _ in
+            guard isVisible, scenePhase == .active, !WatchPresence.shared.isActiveOnWrist,
+                  let finishedID = speaker.lastFinishedID,
+                  rows.contains(where: { $0.id == finishedID }) else { return }
+            Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+                guard isVisible, scenePhase == .active, !WatchPresence.shared.isActiveOnWrist,
+                      !speaker.isPlaying, !speaker.isPreparing,
+                      !voice.isListening, pending == nil, !submitting,
+                      draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                await voice.start(
+                    updating: $draft,
+                    automatic: true,
+                    onSend: { Task { await send() } },
+                    onCommand: handleVoiceCommand
+                )
+            }
+        }
     }
 
     @ViewBuilder
@@ -347,10 +373,14 @@ struct ConversationHistory: View {
                         speaker.play(target.id, text: target.markdown_text, desktop: desktop, automatic: true)
                     }
                 }
-            } else if !older, let newest = assistantMessages.last, !seenAssistantIDs.contains(newest.id) {
+            } else if !older {
+                let newAssistant = assistantMessages.filter { !seenAssistantIDs.contains($0.id) }
                 seenAssistantIDs.formUnion(assistantMessages.map(\.id))
-                if !WatchPresence.shared.isActiveOnWrist && !voice.isListening && scenePhase == .active {
-                    speaker.play(newest.id, text: newest.markdown_text, desktop: desktop, automatic: true)
+                if !newAssistant.isEmpty && isVisible && scenePhase == .active && !WatchPresence.shared.isActiveOnWrist {
+                    for msg in newAssistant where !queuedAutoplay.contains(where: { $0.id == msg.id }) {
+                        queuedAutoplay.append(msg)
+                    }
+                    playNextQueuedIfIdle()
                 }
             } else {
                 seenAssistantIDs.formUnion(assistantMessages.map(\.id))
@@ -378,6 +408,33 @@ struct ConversationHistory: View {
                 isBlocked = true
                 status = error.localizedDescription
             }
+        }
+    }
+
+    private func playNextQueuedIfIdle() {
+        guard isVisible, scenePhase == .active, !WatchPresence.shared.isActiveOnWrist,
+              !speaker.isPreparing, !speaker.isPlaying, !voice.isListening, pending == nil,
+              !queuedAutoplay.isEmpty else { return }
+        let next = queuedAutoplay.removeFirst()
+        speaker.play(next.id, text: next.markdown_text, desktop: desktop, automatic: true)
+    }
+
+    @MainActor private func handleVoiceCommand(_ command: WatchVoiceCommand) {
+        switch command {
+        case .send(let message):
+            draft = message
+            Task { await send() }
+        case .next:
+            draft = ""
+            if let next = queuedAutoplay.first {
+                queuedAutoplay.removeFirst()
+                speaker.play(next.id, text: next.markdown_text, desktop: desktop, automatic: true)
+            } else {
+                status = "No more queued replies in this conversation."
+            }
+        case .stop:
+            voice.stop()
+            speaker.pause()
         }
     }
 }
