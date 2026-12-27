@@ -1,0 +1,26 @@
+[project]
+name = "walk-voice-bridge"
+version = "0.1.0"
+description = "Zero-API-key hands-free voice bridge across Claude Code, Codex, and Antigravity sessions."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "faster-whisper>=1.1.0",
+    "httpx>=0.27.0",
+]
+
+[project.optional-dependencies]
+antigravity = [
+    "google-antigravity",
+]
+
+[project.scripts]
+walk-bridge = "walk_bridge.main:main"
+
+[tool.setuptools.packages.find]
+include = ["walk_bridge*"]
+
+[tool.setuptools.package-data]
+walk_bridge = ["migrations/*.sql"]

@@ -1,0 +1,559 @@
+import SwiftUI
+import Security
+import FoundationModels
+
+enum PhoneAPI {
+    static let bridgeAddressPreference = "windowsBridgeAddress"
+    static let appIdentifier = Bundle.main.bundleIdentifier ?? "org.walkbridge.app"
+    private static let desktopSession = URLSession(
+        configuration: .ephemeral, delegate: NoBridgeRedirects(), delegateQueue: nil
+    )
+
+    static var base: URL {
+        if let pair = MacPairing.current, UserDefaults.standard.bool(forKey: "useMac") { return pair.url }
+        return windows
+    }
+    static var windows: URL { configuredWindows ?? URL(string: "https://walk.invalid")! }
+    static var configuredWindows: URL? {
+        bridgeURL(UserDefaults.standard.string(forKey: bridgeAddressPreference) ?? "")
+    }
+    static var hasWindowsPassword: Bool {
+        guard let desktop = configuredWindows else { return false }
+        return SecItemCopyMatching(key(for: desktop) as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func bridgeURL(_ input: String) -> URL? {
+        guard var origin = URLComponents(string: input.trimmingCharacters(in: .whitespacesAndNewlines)),
+              origin.scheme?.lowercased() == "https", let host = origin.host, !host.isEmpty,
+              origin.port.map({ (1...65535).contains($0) }) ?? true,
+              origin.user == nil, origin.password == nil, origin.query == nil, origin.fragment == nil,
+              origin.path.isEmpty || origin.path == "/" else { return nil }
+        origin.scheme = "https"
+        origin.host = host.lowercased()
+        origin.path = ""
+        if origin.port == 443 { origin.port = nil }
+        return origin.url
+    }
+
+    private static func key(for desktop: URL) -> [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: appIdentifier,
+         kSecAttrAccount as String: desktop.absoluteString]
+    }
+
+    static func save(_ password:String) -> Bool {
+        guard let desktop = configuredWindows else { return false }
+        let key = key(for: desktop)
+        var q=key
+        q[kSecValueData as String]=Data(password.utf8)
+        q[kSecAttrAccessible as String]=kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status=SecItemAdd(q as CFDictionary,nil)
+        if status == errSecDuplicateItem {
+            return SecItemUpdate(key as CFDictionary,[kSecValueData as String:Data(password.utf8)] as CFDictionary) == errSecSuccess
+        }
+        return status == errSecSuccess
+    }
+    static func send(_ packet:[String:String]) async throws -> Data {
+        switch packet["action"] {
+        case "speech":
+            return try await WatchSpeechRelay.shared.chunk(packet)
+        case "siriAsk":
+            let answer = try await SiriWalk.ask(packet["text"] ?? "")
+            return try JSONEncoder().encode(answer)
+        case "siriRead":
+            let answer = try await SiriWalk.read()
+            return try JSONEncoder().encode(answer)
+        default:
+            break
+        }
+        let desktop = base
+        var url=desktop.appendingPathComponent("api/wrist")
+        if packet["action"] == "read", let id=packet["id"], UUID(uuidString:id) != nil {
+            url=url.appendingPathComponent(id).appending(queryItems:[.init(name:"offset",value:packet["offset"])])
+        }
+        let data = try await request(url, body: packet["action"] == "reply" ? packet : nil)
+        if packet["action"] == "read", packet["offset"] == "0", let session = packet["session"], base == desktop {
+            SiriConversation.remember(session, on: desktop)
+        }
+        return data
+    }
+
+    static func request(_ url: URL, body: [String:String]? = nil, timeout: TimeInterval = 15) async throws -> Data {
+        if let mac = MacPairing.current, url.host == mac.url.host, url.port == mac.url.port, url.scheme == "https" {
+            return try await perform(url, body, timeout, mac.password, MacPairing.session)
+        }
+        guard let desktop = configuredWindows else {
+            throw WalkError(message: "Set your desktop bridge address in Walk.")
+        }
+        guard url.host == desktop.host, url.port == desktop.port, url.scheme == desktop.scheme,
+              url.user == nil, url.password == nil else {
+            throw WalkError(message: "Unknown Walk host.")
+        }
+        var q=key(for: desktop)
+        q[kSecReturnData as String]=true
+        var saved:CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary,&saved) == errSecSuccess,
+              let raw=saved as? Data, let password=String(data:raw,encoding:.utf8) else {
+            throw WalkError(message:"Save your Walk password on iPhone.")
+        }
+        return try await perform(url, body, timeout, password, desktopSession)
+    }
+    static func perform(_ url: URL, _ body: [String:String]?, _ timeout: TimeInterval,
+                        _ password: String, _ session: URLSession) async throws -> Data {
+        var r=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:timeout)
+        r.setValue("Basic "+Data(("walk:"+password).utf8).base64EncodedString(),forHTTPHeaderField:"Authorization")
+        if let body {
+            r.httpMethod="POST"
+            r.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            r.httpBody=try JSONEncoder().encode(body)
+        }
+        let (data,response)=try await session.data(for:r)
+        guard let http=response as? HTTPURLResponse,(200...299).contains(http.statusCode) else {
+            if (response as? HTTPURLResponse)?.statusCode == 404 && url.path.hasPrefix("/api/desktop/") {
+                throw WalkError(message: "Desktop conversations unavailable. Update the bridge or refresh the list.")
+            }
+            if (response as? HTTPURLResponse)?.statusCode == 404 && url.path == "/api/wrist/speech" {
+                throw WalkError(message: "Update your Walk bridge for Kokoro playback.")
+            }
+            if (response as? HTTPURLResponse)?.statusCode == 401 {
+                throw WalkError(message:"Incorrect password. Tap the key to update it.")
+            }
+            let detail=(try? JSONSerialization.jsonObject(with:data) as? [String:String])?["detail"]
+            throw WalkError(message:detail ?? "Check Tailscale and your Walk password.")
+        }
+        return data
+    }
+}
+
+private final class NoBridgeRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+private actor WatchSpeechRelay {
+    static let shared = WatchSpeechRelay()
+    private var token: UUID?
+    private var fetch: Task<Void, Never>?
+    private var result: Result<Data, Error>?
+
+    func chunk(_ packet: [String: String]) throws -> Data {
+        guard let token = UUID(uuidString: packet["token"] ?? ""),
+              let id = packet["id"], UUID(uuidString: id) != nil,
+              let offset = Int(packet["offset"] ?? ""), offset >= 0 else {
+            throw WalkError(message: "Invalid speech request.")
+        }
+        if self.token != token {
+            guard offset == 0 else { throw WalkError(message: "Start playback again.") }
+            fetch?.cancel()
+            result = nil
+            self.token = token
+            let desktop = PhoneAPI.base
+            let voiceBridge = MacPairing.current?.url ?? desktop
+            fetch = Task {
+                do {
+                    let audio = try await Self.prepare(id, desktop: desktop, voiceBridge: voiceBridge)
+                    if self.token == token { result = .success(audio) }
+                } catch {
+                    if self.token == token { result = .failure(error) }
+                }
+            }
+        }
+
+        let encoder = JSONEncoder()
+        guard let result else {
+            return try encoder.encode(WatchSpeechChunk(bytes: nil, next: 0))
+        }
+        let audio = try result.get()
+        guard offset < audio.count else { throw WalkError(message: "Invalid audio position.") }
+        let end = min(offset + 16_384, audio.count)
+        return try encoder.encode(WatchSpeechChunk(
+            bytes: audio.subdata(in: offset..<end), next: end == audio.count ? 0 : end
+        ))
+    }
+
+    private static func prepare(_ id: String, desktop: URL, voiceBridge: URL) async throws -> Data {
+        let answer = desktop.appendingPathComponent("api/wrist").appendingPathComponent(id)
+        var text = ""
+        var offset = 0
+        repeat {
+            try Task.checkCancellation()
+            let url = answer.appending(queryItems: [.init(name: "offset", value: String(offset))])
+            let page = try JSONDecoder().decode(Page.self, from: await PhoneAPI.request(url))
+            guard page.next == 0 || page.next > offset else { throw WalkError(message: "Invalid answer position.") }
+            text += page.body
+            guard text.unicodeScalars.count <= 32_000 else { throw WalkError(message: "This answer is too long to read on Watch.") }
+            offset = page.next
+        } while offset > 0
+        let endpoint = voiceBridge.appendingPathComponent("api/wrist/speech")
+        let audio = try await PhoneAPI.request(endpoint, body: ["text": text], timeout: 120)
+        guard !audio.isEmpty, audio.count <= 10_000_000 else { throw WalkError(message: "Invalid speech audio.") }
+        return audio
+    }
+}
+
+@main struct WalkPhone: App {
+    @State private var password = ""
+    @State private var refreshID = UUID()
+    @State private var failed = false
+    @State private var editingPassword = !PhoneAPI.hasWindowsPassword
+    @State private var editingBridge = PhoneAPI.configuredWindows == nil
+    @State private var bridgeAddress = PhoneAPI.configuredWindows?.absoluteString ?? ""
+    @State private var bridgeError = ""
+    @State private var sheet: WalkRoute?
+    @AppStorage(WalkRoute.preference) private var requestedRoute = ""
+    @State private var needsWatchDictationPermission = PhoneDictation.needsPermission
+    @State private var watchDictationPermissionDenied = false
+    @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("useMac") private var useMac = false
+    @AppStorage("walkProvider") private var provider = "codex"
+    init() {
+        _ = MacPairing.current
+        _ = Link.shared
+        #if DEBUG
+        if ProcessInfo.processInfo.environment["WALK_OPEN_RECENT"] == "1" {
+            _sheet = State(initialValue: .recent)
+        }
+        if ProcessInfo.processInfo.environment["WALK_CHECK_LOCAL"] == "1" {
+            if #available(iOS 26.0, *) {
+                Task {
+                    let available = SystemLanguageModel.default.isAvailable
+                    print("Walk on-device model available: \(available)")
+                    guard available else { return }
+                    do {
+                        let result = try await LanguageModelSession().respond(to: "Reply with the words blue lantern.").content
+                        print("Walk on-device response check: \(result.localizedCaseInsensitiveContains("blue lantern"))")
+                    } catch {
+                        print("Walk on-device response check failed: \((error as NSError).domain) \((error as NSError).code)")
+                    }
+                }
+            }
+        }
+        if ProcessInfo.processInfo.environment["WALK_CHECK"] == "1" {
+            Task {
+                do {
+                    let data = try await PhoneAPI.send(["action": "inbox"])
+                    let answers = try JSONDecoder().decode([Answer].self, from: data)
+                    print("Walk check mac=\(PhoneAPI.base != PhoneAPI.windows) answers=\(answers.count)")
+                    for name in ["codex", "claude", "antigravity-desktop"] {
+                        let response = try await PhoneAPI.request(PhoneAPI.base.appendingPathComponent("api/desktop/\(name)"))
+                        let rows = try JSONDecoder().decode([DesktopList.ThreadRow].self, from: response)
+                        print("Walk check \(name) count=\(rows.count)")
+                    }
+                } catch { print("Walk check error \((error as NSError).domain) \((error as NSError).code)") }
+            }
+        }
+        #endif
+    }
+    var body: some Scene {
+        WindowGroup {
+            NavigationStack {
+                VStack {
+                    if MacPairing.current != nil {
+                        Picker("Computer", selection: $useMac) {
+                            Text("Mac").tag(true)
+                            Text("Windows").tag(false)
+                        }.pickerStyle(.segmented).padding(.horizontal)
+                        .onChange(of: useMac) { refreshID = UUID() }
+                    }
+                    if editingBridge && !useMac {
+                        HStack {
+                            TextField("HTTPS bridge address", text: $bridgeAddress)
+                                .textFieldStyle(.roundedBorder).autocorrectionDisabled()
+                                .textInputAutocapitalization(.never).keyboardType(.URL)
+                            Button("Save address") {
+                                guard let address = PhoneAPI.bridgeURL(bridgeAddress) else {
+                                    bridgeError = "Enter an HTTPS address without a path or login details."
+                                    return
+                                }
+                                UserDefaults.standard.set(address.absoluteString, forKey: PhoneAPI.bridgeAddressPreference)
+                                bridgeError = ""
+                                editingBridge = false
+                                password = ""
+                                failed = false
+                                editingPassword = !PhoneAPI.hasWindowsPassword
+                                refreshID = UUID()
+                            }.disabled(bridgeAddress.isEmpty)
+                        }.padding(.horizontal)
+                        if !bridgeError.isEmpty { Text(bridgeError).font(.caption) }
+                    }
+                    if editingPassword && !editingBridge && !useMac {
+                        HStack {
+                            SecureField("Desktop Walk password", text: $password)
+                                .textContentType(.password).textFieldStyle(.roundedBorder)
+                            Button("Save") {
+                                failed = !PhoneAPI.save(password)
+                                if !failed {
+                                    password = ""
+                                    editingPassword = false
+                                    refreshID = UUID()
+                                }
+                            }.disabled(password.isEmpty)
+                        }.padding(.horizontal)
+                        if failed { Text("Could not save to Keychain.") }
+                    }
+                    if needsWatchDictationPermission {
+                        Button("Enable Watch dictation") {
+                            Task {
+                                let allowed = await PhoneDictation.requestPermission()
+                                needsWatchDictationPermission = !allowed
+                                watchDictationPermissionDenied = !allowed
+                            }
+                        }
+                        if watchDictationPermissionDenied {
+                            Text("Allow Speech Recognition for Walk in iPhone Settings.")
+                                .font(.caption)
+                        }
+                    }
+                    Picker("Provider", selection: $provider) {
+                        Text("Codex").tag("codex")
+                        Text("Claude Code").tag("claude")
+                        Text("Antigravity").tag("antigravity-desktop")
+                    }.pickerStyle(.segmented).padding(.horizontal)
+                    HStack {
+                        Button("Ask Walk", systemImage: "waveform") {
+                            sheet = .walk
+                        }.buttonStyle(.borderedProminent)
+                        Button("Conversations", systemImage: "bubble.left.and.bubble.right") {
+                            sheet = .conversations
+                        }.buttonStyle(.bordered).disabled((editingBridge || editingPassword) && !useMac)
+                        Button("New project chat", systemImage: "square.and.pencil") {
+                            sheet = .project
+                        }.labelStyle(.iconOnly).buttonStyle(.bordered).disabled((editingBridge || editingPassword) && !useMac)
+                    }
+                    Inbox().id(refreshID)
+                }
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { needsWatchDictationPermission = PhoneDictation.needsPermission }
+                }
+                .onChange(of: requestedRoute, initial: true) { _, value in
+                    guard let route = WalkRoute(rawValue: value) else { return }
+                    sheet = route == .answers ? nil : route
+                    requestedRoute = ""
+                }
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        if !useMac {
+                            Menu("Bridge settings", systemImage: "gearshape") {
+                                Button("Bridge address") { editingBridge = true }
+                                Button("Password") {
+                                    password = ""
+                                    editingPassword = true
+                                }.disabled(PhoneAPI.configuredWindows == nil)
+                            }
+                        }
+                    }
+                }
+                .sheet(item: $sheet, onDismiss: { refreshID = UUID() }) { route in
+                    switch route {
+                    case .walk: LocalWalkView()
+                    case .conversations: DesktopList(provider: provider)
+                    case .project: NewConversation(provider: provider)
+                    case .answers: EmptyView()
+                    case .recent: RecentWalkConversation()
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct NewConversation: View {
+    let provider: String
+    struct Projects: Decodable {
+        let workspaces: [String]
+        let last_project: String?
+    }
+    private let desktop = PhoneAPI.base
+    private var lastKey: String { "lastWalkProject." + desktop.absoluteString }
+    @State private var sortingProjects = false
+    struct Created: Decodable {
+        struct Session: Decodable { let id: String }
+        let session: Session
+    }
+    @Environment(\.dismiss) private var dismiss
+    @State private var projects: [String] = []
+    @State private var project = ""
+    @State private var filter = ""
+    @State private var choosing = false
+    @State private var prompt = ""
+    @State private var status = ""
+    @State private var sending = false
+    @State private var sessionID: String?
+    @State private var requestID = UUID().uuidString
+    @State private var voiceCapture = PhoneVoiceCapture()
+    @State private var opened: DesktopList.Opened?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Button {
+                    filter = ""
+                    choosing = true
+                } label: {
+                    LabeledContent("Project", value: project.isEmpty ? "Choose a project" : project)
+                }.disabled(sending || sessionID != nil || projects.isEmpty)
+                PhoneVoiceInput(title: "Dictate prompt", text: $prompt,
+                                onSend: { Task { await send() } }, capture: voiceCapture)
+                    .disabled(sending)
+                Button("Send", action: { Task { await send() } })
+                    .disabled(sending || voiceCapture.isListening || project.isEmpty || prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                if sending { ProgressView("Waiting for a reply…") }
+                if !status.isEmpty { Text(status) }
+            }
+            .navigationDestination(isPresented: $choosing) {
+                List {
+                    PhoneVoiceInput(title: "Find a project by voice", text: $filter)
+                    ForEach(projects.filter { VoiceSearch.matches($0, query: filter) }, id: \.self) { name in
+                        Button(name) {
+                            project = name
+                            choosing = false
+                        }
+                    }
+                }
+                .navigationTitle("Projects")
+                .disabled(sortingProjects)
+                .overlay { if sortingProjects { ProgressView("Sorting by recent changes...").padding().background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12)) } }
+                .task { await orderProjects() }
+            }
+            .navigationTitle("New conversation")
+            .navigationBarTitleDisplayMode(.inline)
+            .navigationDestination(item: $opened) { chat in
+                ConversationHistory(session: chat.session, provider: chat.thread.isEmpty ? nil : provider,
+                                    thread: chat.thread.isEmpty ? nil : chat.thread, title: chat.title ?? "Conversation")
+            }
+            .interactiveDismissDisabled(sending)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Close") { dismiss() }.disabled(sending)
+                }
+            }
+            .task {
+                do {
+                    let data = try await PhoneAPI.request(desktop.appendingPathComponent("api/state"))
+                    let state = try JSONDecoder().decode(Projects.self, from: data)
+                    projects = state.workspaces
+                    if project.isEmpty {
+                        let saved = UserDefaults.standard.string(forKey: lastKey)
+                        project = [saved, state.last_project].compactMap { $0 }.first { projects.contains($0) } ?? ""
+                    }
+                    if projects.isEmpty { status = "No projects found on the desktop." }
+                    else { await orderProjects() }
+                } catch { status = error.localizedDescription }
+            }
+        }
+    }
+
+    @MainActor func orderProjects() async {
+        guard !sortingProjects else { return }
+        sortingProjects = true
+        defer { sortingProjects = false }
+        do {
+            let data = try await PhoneAPI.request(desktop.appendingPathComponent("api/mobile/projects"), timeout: 45)
+            projects = try JSONDecoder().decode(Projects.self, from: data).workspaces
+            if !sending && !projects.contains(project) { project = "" }
+        } catch {
+            if !Task.isCancelled { status = "Recent changes unavailable. Showing the original project list." }
+        }
+    }
+
+    @MainActor func send() async {
+        guard !sending, !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !project.isEmpty else { status = "Choose a project before sending."; return }
+        guard desktop == PhoneAPI.base else { status = "Desktop changed. Reopen New Conversation."; return }
+        sending = true
+        status = ""
+        defer { sending = false }
+        do {
+            if provider != "codex" || PhoneAPI.base != PhoneAPI.windows {
+                let data = try await PhoneAPI.request(PhoneAPI.base.appendingPathComponent("api/desktop/turn"),
+                    body: ["provider": provider, "project": project, "prompt": prompt, "request_id": requestID], timeout: 330)
+                UserDefaults.standard.set(project, forKey: lastKey)
+                opened = try JSONDecoder().decode(DesktopList.Opened.self, from: data)
+                return
+            }
+            let endpoint = PhoneAPI.base.appendingPathComponent("api/direct/sessions")
+            if sessionID == nil {
+                let data = try await PhoneAPI.request(endpoint, body: ["cwd": project, "title": String(prompt.prefix(60))], timeout: 60)
+                sessionID = try JSONDecoder().decode(Created.self, from: data).session.id
+            }
+            guard let id = sessionID, UUID(uuidString: id) != nil else {
+                throw WalkError(message: "Invalid conversation ID.")
+            }
+            _ = try await PhoneAPI.request(endpoint.appendingPathComponent(id).appendingPathComponent("turns"),
+                                           body: ["prompt": prompt, "request_id": requestID], timeout: 300)
+            UserDefaults.standard.set(project, forKey: lastKey)
+            opened = DesktopList.Opened(session: id, thread: "", title: "Conversation")
+        } catch {
+            status = error.localizedDescription + " Check Answers before retrying."
+        }
+    }
+}
+
+struct DesktopList: View {
+    struct ThreadRow: Decodable, Identifiable {
+        let id, title, project: String
+        let updated: TimeInterval
+    }
+    struct Opened: Decodable, Hashable {
+        let session, thread: String
+        let title: String?
+    }
+    let provider: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var threads: [ThreadRow] = []
+    @State private var filter = ""
+    @State private var status = ""
+    @State private var loading = false
+    @State private var opened: Opened?
+    var endpoint: URL { PhoneAPI.base.appendingPathComponent("api/desktop/\(provider)") }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                PhoneVoiceInput(title: "Find a conversation by voice", text: $filter)
+                if loading { ProgressView() }
+                if !status.isEmpty { Text(status) }
+                ForEach(threads.filter { VoiceSearch.matches($0.title + " " + $0.project, query: filter) }) { row in
+                    Button { Task { await open(row) } } label: {
+                        VStack(alignment: .leading) {
+                            Text(row.title).lineLimit(3).foregroundStyle(.primary)
+                            HStack {
+                                Text(row.project)
+                                Spacer()
+                                Text(Date(timeIntervalSince1970: row.updated), style: .relative)
+                            }.font(.caption).foregroundStyle(.secondary)
+                        }
+                    }.disabled(loading)
+                }
+            }
+            .navigationTitle("Conversations")
+            .toolbar { Button("Done") { dismiss() } }
+            .navigationDestination(item: $opened) { item in
+                ConversationHistory(session: item.session, provider: provider, thread: item.thread,
+                                    title: item.title ?? "Conversation")
+            }
+            .refreshable { await refresh() }
+            .task { await refresh() }
+        }
+    }
+
+    @MainActor func refresh() async {
+        guard !loading else { return }
+        loading = true
+        defer { loading = false }
+        do {
+            threads = try JSONDecoder().decode([ThreadRow].self, from: await PhoneAPI.request(endpoint, timeout: 60))
+            status = threads.isEmpty ? "No desktop conversations found for this provider." : ""
+        } catch { status = error.localizedDescription }
+    }
+
+    @MainActor func open(_ row: ThreadRow) async {
+        loading = true
+        defer { loading = false }
+        do {
+            opened = try JSONDecoder().decode(Opened.self, from: await PhoneAPI.request(endpoint.appendingPathComponent(row.id), timeout: 60))
+        } catch { status = error.localizedDescription }
+    }
+}

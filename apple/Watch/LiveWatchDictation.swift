@@ -1,0 +1,155 @@
+import AVFoundation
+import Observation
+import OSLog
+
+@MainActor @Observable final class LiveWatchDictation {
+    private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "org.walkbridge.app.watchkitapp",
+                                    category: "WatchDictation")
+    private var session: UUID?
+    private var listening: Task<Void, Never>?
+    private var expiry: Task<Void, Never>?
+    private var engine: AVAudioEngine?
+    private(set) var transcript = ""
+    private(set) var error: String?
+    var isListening: Bool { session != nil }
+    var isRecording: Bool { engine != nil }
+
+    func start(onSend: @escaping (String) -> Void) {
+        guard !isListening else { return }
+        let id = UUID()
+        session = id
+        error = nil
+        transcript = ""
+        listening = Task {
+            var stage = "microphone permission"
+            do {
+                guard await AVAudioApplication.requestRecordPermission() else {
+                    throw WalkError(message: "Allow microphone access for Walk on the Watch.")
+                }
+                try Task.checkCancellation()
+                stage = "iPhone recognition setup"
+                _ = try await update(.init(action: .start, session: id))
+                try Task.checkCancellation()
+                stage = "Watch microphone startup"
+                let audio = try microphone()
+                stage = "recognition"
+                expiry = Task {
+                    do { try await Task.sleep(for: .seconds(55)) }
+                    catch { return }
+                    if session == id {
+                        error = "Listening timed out."
+                        stop()
+                    }
+                }
+
+                for try await bytes in audio {
+                    let result = try await update(.init(action: .audio, session: id, audio: bytes))
+                    try Task.checkCancellation()
+                    transcript = result.transcript
+                    if let message = ReplyCommand.strip(from: transcript), !message.isEmpty {
+                        transcript = ""
+                        stop()
+                        onSend(message)
+                        return
+                    }
+                    if result.finished {
+                        error = result.error ?? (transcript.isEmpty ? "No speech was recognized. Try system dictation." : nil)
+                        break
+                    }
+                }
+            } catch {
+                guard session == id else { return }
+                let failure = error as NSError
+                Self.log.error("Dictation stopped at \(stage, privacy: .public): \(failure.domain, privacy: .public) \(failure.code)")
+                self.error = error.localizedDescription
+            }
+            if session == id { stop() }
+        }
+    }
+
+    func interrupt() {
+        guard isListening else { return }
+        error = "Dictation stopped when Walk left the foreground. Tap Dictate reply to retry."
+        stop()
+    }
+
+    func stop() {
+        guard let id = session else { return }
+        session = nil
+        expiry?.cancel()
+        expiry = nil
+        listening?.cancel()
+        listening = nil
+        if let engine {
+            engine.stop()
+            engine.inputNode.removeTap(onBus: 0)
+            self.engine = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+        Task {
+            _ = try? await Link.shared.dictation(.init(action: .stop, session: id))
+        }
+    }
+
+    private func update(_ packet: DictationPacket) async throws -> DictationUpdate {
+        let result = try await Link.shared.dictation(packet)
+        if let error = result.error, result.transcript.isEmpty {
+            throw WalkError(message: error)
+        }
+        return result
+    }
+
+    private func microphone() throws -> AsyncThrowingStream<Data, Error> {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playAndRecord, mode: .default)
+            try session.setActive(true)
+        } catch {
+            throw WalkError(message: "Couldn’t start the Watch microphone. \(error.localizedDescription)")
+        }
+        let engine = AVAudioEngine()
+        let input = engine.inputNode
+        let source = input.outputFormat(forBus: 0)
+        guard source.sampleRate > 0, source.channelCount > 0,
+              let destination = AVAudioFormat(
+                commonFormat: .pcmFormatInt16, sampleRate: 16_000, channels: 1, interleaved: false
+              ),
+              let converter = AVAudioConverter(from: source, to: destination) else {
+            try? session.setActive(false, options: .notifyOthersOnDeactivation)
+            throw WalkError(message: "The Watch microphone is unavailable.")
+        }
+        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(16))
+        input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(source.sampleRate / 5), format: source,
+                         block: Self.audioTap(converter, source: source, destination: destination, continuation: continuation))
+        self.engine = engine
+        try engine.start()
+        return stream
+    }
+
+    private nonisolated static func audioTap(
+        _ converter: AVAudioConverter, source: AVAudioFormat, destination: AVAudioFormat,
+        continuation: AsyncThrowingStream<Data, Error>.Continuation
+    ) -> AVAudioNodeTapBlock {
+        { buffer, _ in
+            let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16_000 / source.sampleRate)) + 32
+            guard let output = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: capacity) else { return }
+            var fed = false
+            var error: NSError?
+            let conversion = converter.convert(to: output, error: &error) { _, status in
+                status.pointee = fed ? .noDataNow : .haveData
+                if fed { return nil }
+                fed = true
+                return buffer
+            }
+            if conversion == .error {
+                continuation.finish(throwing: WalkError(message: "Unable to read the Watch microphone."))
+                return
+            }
+            guard output.frameLength > 0, let samples = output.int16ChannelData?[0] else { return }
+            let chunk = Data(bytes: samples, count: Int(output.frameLength) * MemoryLayout<Int16>.size)
+            if case .dropped = continuation.yield(chunk) {
+                continuation.finish(throwing: WalkError(message: "The iPhone connection is too slow for live dictation."))
+            }
+        }
+    }
+}

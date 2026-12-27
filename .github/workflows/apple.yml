@@ -1,0 +1,28 @@
+name: Apple build
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build unsigned iPhone and Watch apps
+        env:
+          WALK_BUILD_DIR: ${{ runner.temp }}/WalkBuild
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d "$RUNNER_TEMP/walk.XXXXXX")
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o "$tools/xcodegen.zip"
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  $tools/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$tools/xcodegen.zip" -d "$tools"
+          PATH="$tools/xcodegen/bin:$PATH" zsh apple/check-build.zsh

@@ -1,0 +1,85 @@
+# Runtime and private conversation data
+data/
+data/sessions.json
+data/audio/
+data/backup-*/
+data/*.log
+data/cloudflared_quick.yml
+*.jsonl
+
+# Secrets, credentials, tokens, keys, and environment files
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*secret*
+*token*
+*credential*
+credentials.json
+secrets.json
+secrets.yaml
+secrets.yml
+
+# Databases
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+
+# Generated audio and media
+*.mp3
+*.wav
+*.ogg
+*.m4a
+*.webm
+*.flac
+
+# Virtual environments
+.venv/
+.kokoro-venv/
+venv/
+env/
+ENV/
+
+# Python caches, build artifacts, and test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+*.egg
+dist/
+build/
+.eggs/
+
+# Logs
+*.log
+logs/
+
+# OS and IDE temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+*.tmp
+*.temp
+*.bak
+
+# XcodeGen outputs
+/apple/Generated/
+/apple/Walk.xcodeproj/

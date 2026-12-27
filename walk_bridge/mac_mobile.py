@@ -1,0 +1,36 @@
+"""Private local TLS endpoint for an iPhone paired using Xcode device services."""
+import os
+from pathlib import Path
+
+import uvicorn
+from fastapi.responses import Response
+
+from .config import BridgeConfig
+from .server import create_app
+
+
+def main():
+    home = Path.home()
+    root = home / "Library/Application Support/WalkLocal"
+    cfg = BridgeConfig(mobile_only=True, data_dir=root / "mobile",
+                       kokoro_python=Path(os.getenv("WALK_KOKORO_PYTHON", root / "kokoro-venv/bin/python")),
+                       workspaces_root=Path(os.getenv("WALK_WORKSPACES_ROOT", home / "Developer")))
+    app = create_app(cfg, mobile_password=(root / "password").read_text().strip())
+
+    @app.middleware("http")
+    async def native_only(request, call_next):
+        path = request.url.path
+        if request.headers.get("origin") or not (
+            path in ("/api/state", "/api/wrist") or
+            path.startswith(("/api/desktop/", "/api/mobile/history/", "/api/wrist/"))
+        ):
+            return Response(status_code=403)
+        return await call_next(request)
+
+    uvicorn.run(app, host=os.environ["WALK_MAC_ADDRESS"], port=int(os.getenv("WALK_MAC_PORT", "18770")),
+                ssl_certfile=str(root / "phone.crt"), ssl_keyfile=str(root / "phone.key"),
+                access_log=False)
+
+
+if __name__ == "__main__":
+    main()
