@@ -165,6 +165,11 @@ struct ConversationHistory: View {
                 status = "Still waiting for the assistant. Walk will keep checking automatically."
             }
         }
+        .onAppear {
+            if !loaded, let current = speaker.selectedID, current != replyTo?.id {
+                speaker.stop()
+            }
+        }
         .onDisappear { speaker.stop() }
     }
 

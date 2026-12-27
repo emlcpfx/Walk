@@ -155,7 +155,11 @@ final class Link: NSObject, WCSessionDelegate {
 #if os(iOS)
 struct Inbox: View {
     var isCoveredBySheet = false
+    private static let hiddenKey = "walkHiddenInboxAnswerIDs"
     @State private var answers: [Answer] = []
+    @State private var hiddenAnswerIDs: Set<String> = Set(
+        UserDefaults.standard.stringArray(forKey: hiddenKey) ?? []
+    )
     @State private var seenIDs: Set<String> = []
     @State private var hasLoadedOnce = false
     @State private var isVisible = false
@@ -163,6 +167,19 @@ struct Inbox: View {
     @State private var loading = false
     private var speaker = AnswerSpeaker.shared
     @Environment(\.scenePhase) private var scenePhase
+
+    private var visibleConversations: [Answer] {
+        var seenSessions = Set<String>()
+        var result: [Answer] = []
+        for answer in answers {
+            guard !seenSessions.contains(answer.session) else { continue }
+            seenSessions.insert(answer.session)
+            if !hiddenAnswerIDs.contains(answer.id) {
+                result.append(answer)
+            }
+        }
+        return result
+    }
 
     var body: some View {
         List {
@@ -183,44 +200,90 @@ struct Inbox: View {
                         }
                         HStack {
                             Button(speaker.buttonTitle(for: current.id), systemImage: speaker.buttonIcon(for: current.id)) {
-                                speaker.toggle(current.id, text: current.body, desktop: PhoneAPI.base)
+                                toggleAudio(for: current)
                             }.font(.footnote)
                             Button("Replay", systemImage: "arrow.counterclockwise") {
-                                speaker.replay(current.id, text: current.body, desktop: PhoneAPI.base)
+                                replayAudio(for: current)
                             }.font(.footnote)
                             Spacer()
-                            NavigationLink("Open") {
-                                ConversationHistory(session: current.session, replyTo: current, title: current.title, autoplayOnOpen: false)
-                            }.font(.footnote)
+                            NavigationLink("Open", value: current)
+                                .font(.footnote)
                         }
                     }
                     .padding(.vertical, 2)
                 }
             }
             if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
-            if answers.isEmpty && !loading && status.isEmpty { Text("No answers yet. Start a new conversation on iPhone.") }
-            ForEach(answers) { answer in
-                NavigationLink {
-                    ConversationHistory(session: answer.session, replyTo: answer, title: answer.title,
-                                        autoplayOnOpen: speaker.selectedID != answer.id)
-                } label: {
-                    VStack(alignment:.leading, spacing:4) {
-                        Text(answer.title).font(.caption).foregroundStyle(.cyan)
-                        Text(answer.body).lineLimit(3)
-                        Text(String(answer.date.prefix(16))).font(.caption2).foregroundStyle(.secondary)
+            Section("Recent replies") {
+                if visibleConversations.isEmpty && !loading && status.isEmpty {
+                    if !answers.isEmpty && !hiddenAnswerIDs.isEmpty {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("All recent replies are hidden.").foregroundStyle(.secondary)
+                            Button("Restore hidden") {
+                                hiddenAnswerIDs.removeAll()
+                                saveHiddenIDs()
+                            }
+                        }
+                    } else {
+                        Text("No answers yet. Tap Ask Walk or New Chat to start.")
                     }
                 }
-                .simultaneousGesture(TapGesture().onEnded {
-                    if speaker.selectedID != answer.id { speaker.stop() }
-                })
+                ForEach(visibleConversations) { answer in
+                    NavigationLink(value: answer) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(answer.title).font(.caption).foregroundStyle(.cyan).lineLimit(1)
+                                if speaker.selectedID == answer.id && (speaker.isPlaying || speaker.isPreparing) {
+                                    Image(systemName: "waveform")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                            Text(answer.body).lineLimit(3)
+                            Text(String(answer.date.prefix(16))).font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                        let isActive = speaker.selectedID == answer.id && speaker.isPlaying
+                        Button {
+                            toggleAudio(for: answer)
+                        } label: {
+                            Label(isActive ? "Pause" : "Listen",
+                                  systemImage: isActive ? "pause.fill" : "play.fill")
+                        }
+                        .tint(.accentColor)
+                    }
+                    .swipeActions(edge: .trailing, allowsFullSwipe: true) {
+                        Button(role: .destructive) {
+                            if speaker.selectedID == answer.id { speaker.stop() }
+                            hiddenAnswerIDs.insert(answer.id)
+                            saveHiddenIDs()
+                        } label: {
+                            Label("Hide", systemImage: "archivebox")
+                        }
+                    }
+                }
             }
-            Button("Refresh") { Task { await refresh() } }.disabled(loading)
         }
-        .navigationTitle("Answers")
+        .refreshable { await refresh() }
+        .navigationTitle("Walk")
+        .navigationDestination(for: Answer.self) { answer in
+            ConversationHistory(session: answer.session, replyTo: answer, title: answer.title,
+                                autoplayOnOpen: speaker.selectedID != answer.id)
+        }
         .toolbar {
-            ToolbarItem(placement:.confirmationAction) {
-                Button { Task { await refresh() } } label: { Image(systemName:"arrow.clockwise") }
-                .disabled(loading)
+            ToolbarItem(placement: .confirmationAction) {
+                HStack(spacing: 12) {
+                    if !hiddenAnswerIDs.isEmpty {
+                        Button("Restore hidden", systemImage: "arrow.uturn.backward") {
+                            hiddenAnswerIDs.removeAll()
+                            saveHiddenIDs()
+                        }
+                        .labelStyle(.iconOnly)
+                    }
+                    Button { Task { await refresh() } } label: { Image(systemName: "arrow.clockwise") }
+                        .disabled(loading)
+                }
             }
         }
         .task(id: scenePhase) {
@@ -233,6 +296,32 @@ struct Inbox: View {
         }
         .onAppear { isVisible = true }
         .onDisappear { isVisible = false }
+    }
+
+    private func toggleAudio(for answer: Answer) {
+        if speaker.selectedID == answer.id && (speaker.isPreparing || speaker.isPlaying || speaker.isPaused) {
+            speaker.toggle(answer.id, text: answer.body, desktop: PhoneAPI.base)
+            return
+        }
+        let desktop = PhoneAPI.base
+        Task {
+            let fullText = (try? await PhoneAPI.fullAnswerText(answer.id, on: desktop)) ?? answer.body
+            speaker.toggle(answer.id, text: fullText, desktop: desktop)
+        }
+    }
+
+    private func replayAudio(for answer: Answer) {
+        let desktop = PhoneAPI.base
+        Task {
+            let fullText = (try? await PhoneAPI.fullAnswerText(answer.id, on: desktop)) ?? answer.body
+            speaker.replay(answer.id, text: fullText, desktop: desktop)
+        }
+    }
+
+    private func saveHiddenIDs() {
+        let trimmed = Array(hiddenAnswerIDs.prefix(200))
+        hiddenAnswerIDs = Set(trimmed)
+        UserDefaults.standard.set(trimmed, forKey: Self.hiddenKey)
     }
 
     @MainActor func refresh() async {

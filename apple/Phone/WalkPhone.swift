@@ -373,11 +373,6 @@ private actor WatchSpeechRelay {
                             .foregroundStyle(.secondary)
                             .padding(.horizontal)
                     }
-                    Picker("Provider", selection: $provider) {
-                        Text("Codex").tag("codex")
-                        Text("Claude Code").tag("claude")
-                        Text("Antigravity").tag("antigravity-desktop")
-                    }.pickerStyle(.segmented).padding(.horizontal)
                     HStack {
                         Button("Ask Walk", systemImage: "waveform") {
                             AnswerSpeaker.shared.stop()
@@ -387,11 +382,12 @@ private actor WatchSpeechRelay {
                             AnswerSpeaker.shared.stop()
                             sheet = .conversations
                         }.buttonStyle(.bordered).disabled((editingBridge || editingPassword) && !useMac)
-                        Button("New project chat", systemImage: "square.and.pencil") {
+                        Button("New Chat", systemImage: "square.and.pencil") {
                             AnswerSpeaker.shared.stop()
                             sheet = .project
-                        }.labelStyle(.iconOnly).buttonStyle(.bordered).disabled((editingBridge || editingPassword) && !useMac)
+                        }.buttonStyle(.bordered).disabled((editingBridge || editingPassword) && !useMac)
                     }
+                    .padding(.horizontal)
                     Inbox(isCoveredBySheet: sheet != nil).id(refreshID)
                 }
                 .onChange(of: scenePhase, initial: true) { _, phase in
@@ -428,8 +424,8 @@ private actor WatchSpeechRelay {
                 .sheet(item: $sheet, onDismiss: { refreshID = UUID() }) { route in
                     switch route {
                     case .walk: LocalWalkView()
-                    case .conversations: DesktopList(provider: provider)
-                    case .project: NewConversation(provider: provider)
+                    case .conversations: DesktopList()
+                    case .project: NewConversation()
                     case .answers: EmptyView()
                     case .recent: RecentWalkConversation()
                     }
@@ -443,7 +439,7 @@ private actor WatchSpeechRelay {
 }
 
 struct NewConversation: View {
-    let provider: String
+    @AppStorage("walkProvider") private var provider = "codex"
     struct Projects: Decodable {
         let workspaces: [String]
         let last_project: String?
@@ -471,6 +467,13 @@ struct NewConversation: View {
     var body: some View {
         NavigationStack {
             Form {
+                Picker("Provider", selection: $provider) {
+                    Text("Codex").tag("codex")
+                    Text("Claude Code").tag("claude")
+                    Text("Antigravity").tag("antigravity-desktop")
+                }
+                .pickerStyle(.segmented)
+                .disabled(sending || sessionID != nil)
                 Button {
                     filter = ""
                     choosing = true
@@ -584,7 +587,7 @@ struct DesktopList: View {
         let session, thread: String
         let title: String?
     }
-    let provider: String
+    @AppStorage("walkProvider") private var provider = "codex"
     @Environment(\.dismiss) private var dismiss
     @State private var threads: [ThreadRow] = []
     @State private var filter = ""
@@ -596,6 +599,17 @@ struct DesktopList: View {
     var body: some View {
         NavigationStack {
             List {
+                Picker("Provider", selection: $provider) {
+                    Text("Codex").tag("codex")
+                    Text("Claude Code").tag("claude")
+                    Text("Antigravity").tag("antigravity-desktop")
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: provider) { _, _ in
+                    threads = []
+                    status = ""
+                    Task { await refresh() }
+                }
                 PhoneVoiceInput(title: "Find a conversation by voice", text: $filter)
                 if loading { ProgressView() }
                 if !status.isEmpty { Text(status) }
