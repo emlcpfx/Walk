@@ -145,8 +145,12 @@ def test_wrist_reply_preflight_writer_lock_and_idempotent_retry(isolated_config,
         turns.append(dict(id="2", items=[dict(type="agentMessage", phase="final_answer", text="world")]))
         return SimpleNamespace(external_session_id=t, status="completed")
 
+    def fake_fork_writer(control_method, t, cwd=None, model=None):
+        raise ControllerError("fork disabled")
+
     monkeypatch.setattr(writer, "resume_session", fake_resume)
     monkeypatch.setattr(writer, "submit_turn", fake_submit)
+    monkeypatch.setattr(app.state.router.direct, "fork_writer", fake_fork_writer)
 
     with TestClient(app) as c:
         c.auth = ("walk", "test")
@@ -154,7 +158,7 @@ def test_wrist_reply_preflight_writer_lock_and_idempotent_retry(isolated_config,
         sid = opened["session"]
         msg_id = c.get("/api/wrist").json()[0]["id"]
 
-        # When Codex Desktop holds the writer lock, /api/wrist rejects immediately with 409 (never fake 202).
+        # When Codex Desktop holds the writer lock and fork fails, /api/wrist rejects immediately with 409 (never fake 202).
         body = {"session_id": sid, "message_id": msg_id, "text": "Blue lantern check.", "request_id": rid}
         r_locked = c.post("/api/wrist", json=body)
         assert r_locked.status_code == 409
@@ -176,6 +180,83 @@ def test_wrist_reply_preflight_writer_lock_and_idempotent_retry(isolated_config,
 
     assert len(submitted) == 1
     assert submitted[0] == (tid, "Blue lantern check.", rid)
+
+
+def test_wrist_reply_transparently_forks_when_codex_desktop_holds_lock(isolated_config, monkeypatch):
+    cfg = replace(isolated_config, mobile_only=True)
+    app = create_app(cfg, mobile_password="test")
+    codex = app.state.router.direct.app_server
+    orig_tid = str(uuid.uuid4())
+    fork_tid = str(uuid.uuid4())
+    rid = str(uuid.uuid4())
+
+    orig_turns = [dict(id="orig-1", status="completed", items=[
+        dict(type="agentMessage", phase="final_answer", text="Original greeting.")
+    ])]
+    fork_turns = [dict(id="copied-1", status="completed", items=[
+        dict(type="agentMessage", phase="final_answer", text="Original greeting.")
+    ])]
+    threads = {
+        orig_tid: dict(id=orig_tid, name="Locked Thread", cwd=str(cfg.default_cwd)),
+    }
+
+    monkeypatch.setattr(codex, "list_desktop_threads", lambda: list(threads.values()))
+    monkeypatch.setattr(codex, "get_history", lambda t: fork_turns if t == fork_tid else orig_turns)
+    writer = app.state.router.direct._controller_for("walk-app-server", orig_tid)
+    submitted = []
+
+    def fake_resume(t, cwd=None, model=None):
+        if t == orig_tid:
+            raise ControllerError(f"Codex RPC error (-32600) in thread/resume: thread {t} already has an active writer")
+        return SimpleNamespace(external_session_id=t, state="idle")
+
+    def fake_fork_writer(control_method, t, cwd=None, model=None):
+        assert control_method == "walk-app-server"
+        assert t == orig_tid
+        threads[fork_tid] = dict(id=fork_tid, name="Locked Thread", cwd=cwd or str(cfg.default_cwd))
+        return writer, SimpleNamespace(external_session_id=fork_tid, cwd=cwd or str(cfg.default_cwd), model="", state="idle")
+
+    def fake_submit(t, prompt, **kw):
+        submitted.append((t, prompt, kw.get("client_user_message_id")))
+        assert t == fork_tid
+        fork_turns.append(dict(id="new-2", status="completed", items=[
+            dict(type="userMessage", content=[dict(type="text", text=prompt)]),
+            dict(type="agentMessage", phase="final_answer", text="Forked reply received."),
+        ]))
+        return SimpleNamespace(external_session_id=fork_tid, status="completed")
+
+    monkeypatch.setattr(writer, "resume_session", fake_resume)
+    monkeypatch.setattr(app.state.router.direct, "fork_writer", fake_fork_writer)
+    monkeypatch.setattr(writer, "submit_turn", fake_submit)
+
+    with TestClient(app) as c:
+        c.auth = ("walk", "test")
+        opened = c.get(f"/api/desktop/codex/{orig_tid}").json()
+        sid = opened["session"]
+        msg_id = c.get("/api/wrist").json()[0]["id"]
+
+        res = c.post("/api/wrist", json={
+            "session_id": sid,
+            "message_id": msg_id,
+            "text": "Blue lantern check.",
+            "request_id": rid,
+        })
+        assert res.status_code == 202
+
+    # Wait briefly by inspecting DB after TestClient lifespan awaited background wrist_jobs.
+    assert submitted == [(fork_tid, "Blue lantern check.", rid)]
+    updated_sess = app.state.router.store.db.get_session(sid)
+    assert updated_sess is not None
+    assert updated_sess["external_session_id"] == fork_tid
+    assert updated_sess["meta"].get("forked_from") == orig_tid
+
+    msgs = app.state.router.store.get_messages(sid, limit=20, latest=True)
+    # Original greeting must appear only once (no duplicate from copied-1 turn ID).
+    assert [m["markdown_text"] for m in msgs] == [
+        "Original greeting.",
+        "Blue lantern check.",
+        "Forked reply received.",
+    ]
 
 
 def test_mobile_history_includes_failed_error_field(isolated_config):

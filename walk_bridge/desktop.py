@@ -10,6 +10,7 @@ import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Optional
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
@@ -76,6 +77,7 @@ class Desktop:
         self.codex = router.direct.app_server
         self.lock = threading.RLock()
         self.busy = set()
+        self._preforked: dict[str, tuple[Any, str, set[str]]] = {}
 
     def catalog(self, provider):
         if provider not in PROVIDERS:
@@ -165,7 +167,7 @@ class Desktop:
                 if m.external_session_id == key and not m.is_subagent and m.is_final and not m.truncated:
                     yield m.role, m.source_message_id, m.markdown_text, m.created_at
 
-    def open(self, provider, key):
+    def open(self, provider, key, *, skip_sources: Optional[set[str]] = None):
         row = self.resolve(provider, key)
         history = list(self.messages(provider, row))
         with self.lock:
@@ -177,26 +179,54 @@ class Desktop:
                 raise HTTPException(409, "Session is managed by another integration.")
             with self.db.connection() as conn:
                 seen = {r[0] for r in conn.execute("SELECT source_message_id FROM messages WHERE session_id=?", (s["id"],))}
+            if skip_sources:
+                seen |= skip_sources
             for role, source, text, date in history:
                 if source not in seen:
                     self.db.append_message(session_id=s["id"], role=role, source_message_id=source,
                         markdown_text=text, created_at=date, ignore_duplicate=True, is_authoritative=True)
             return {"session": s["id"], "thread": key, "title": s["title"]}
 
+    def _fork_locked_codex_thread(self, key: str, cwd: str) -> tuple[Any, str, set[str]]:
+        try:
+            fork_writer, fork_info = self.router.direct.fork_writer(
+                "walk-app-server", key, cwd=cwd or None
+            )
+        except (ControllerError, AttributeError, NotImplementedError) as exc:
+            raise HTTPException(
+                409,
+                "This Codex conversation is open in the Codex desktop app. Switch away from or close it on your Mac, then retry.",
+            ) from exc
+        fork_id = fork_info.external_session_id
+        pre_turns = self.codex.get_history(fork_id)
+        skip_sources = {
+            f"codex:user:turn:{t.get('id')}"
+            for t in pre_turns
+            if isinstance(t, dict) and t.get("id")
+        } | {
+            f"codex:turn:{t.get('id')}"
+            for t in pre_turns
+            if isinstance(t, dict) and t.get("id")
+        }
+        return fork_writer, fork_id, skip_sources
+
     def preflight_codex_turn(self, key: str, cwd: str) -> None:
         turns = self.codex.get_history(key)
         if turns and turns[-1].get("status") == "inProgress":
             raise HTTPException(409, "Wait for the current desktop turn to finish.")
+        with self.lock:
+            if key in self._preforked:
+                return
         writer = self.router.direct._controller_for("walk-app-server", key)
         try:
             writer.resume_session(key, cwd=cwd or None)
         except ControllerError as exc:
             msg = str(exc)
             if "already has an active writer" in msg.lower():
-                raise HTTPException(
-                    409,
-                    "This Codex conversation is open in the Codex desktop app. Switch away from or close it on your Mac, then retry.",
-                ) from exc
+                forked = self._fork_locked_codex_thread(key, cwd)
+                with self.lock:
+                    self._preforked[key] = forked
+                return
             raise HTTPException(502, f"Codex unavailable: {msg}") from exc
 
     def turn(self, req):
@@ -236,13 +266,20 @@ class Desktop:
                     )
             self.busy.add(destination)
         dispatched = False
+        original_key = key
+        skip_sources: set[str] = set()
         try:
             if provider == "codex":
                 if key:
                     turns = self.codex.get_history(key)
                     if turns and turns[-1].get("status") == "inProgress":
                         raise HTTPException(409, "Wait for the current desktop turn to finish.")
-                    writer = self.router.direct._controller_for("walk-app-server", key)
+                    with self.lock:
+                        preforked = self._preforked.pop(key, None)
+                    if preforked is not None:
+                        writer, key, skip_sources = preforked
+                    else:
+                        writer = self.router.direct._controller_for("walk-app-server", key)
                 else:
                     writer, info = self.router.direct.create_writer("walk-app-server", cwd)
                     key = info.external_session_id
@@ -250,15 +287,27 @@ class Desktop:
                 try:
                     result = writer.submit_turn(key, prompt, cwd=cwd, client_user_message_id=rid)
                 except ControllerError as exc:
-                    if "already has an active writer" in str(exc).lower():
+                    if "already has an active writer" in str(exc).lower() and original_key and key == original_key:
                         dispatched = False
-                        raise HTTPException(
-                            409,
-                            "This Codex conversation is open in the Codex desktop app. Switch away from or close it on your Mac, then retry.",
-                        ) from exc
-                    raise
+                        writer, key, skip_sources = self._fork_locked_codex_thread(original_key, cwd)
+                        dispatched = True
+                        result = writer.submit_turn(key, prompt, cwd=cwd, client_user_message_id=rid)
+                    else:
+                        raise
                 if result.external_session_id != key or result.status != "completed":
                     raise HTTPException(502, "Check the turn in Codex before retrying.")
+                if original_key and key != original_key:
+                    if self.cfg.allowed_session_ids and original_key in self.cfg.allowed_session_ids:
+                        if isinstance(self.cfg.allowed_session_ids, set):
+                            self.cfg.allowed_session_ids.add(key)
+                    with self.lock:
+                        existing_sess = self.db.get_session_by_external("codex", original_key)
+                        if existing_sess is not None and self.db.get_session_by_external("codex", key) is None:
+                            self.db.update_session(
+                                existing_sess["id"],
+                                external_session_id=key,
+                                meta={**(existing_sess.get("meta") or {}), "desktop": True, "forked_from": original_key},
+                            )
             elif provider == "claude":
                 cli = self.router.adapters["claude"]._find_cli()
                 flag = "--resume" if key else "--session-id"
@@ -283,7 +332,7 @@ class Desktop:
                 conn.execute("UPDATE desktop_requests SET thread=?, state='sent' WHERE id=?", (key,rid))
             for _ in range(12):
                 if key in self.catalog(provider):
-                    return self.open(provider, key)
+                    return self.open(provider, key, skip_sources=skip_sources)
                 time.sleep(.5)
             raise HTTPException(502, "Sent. Refresh desktop conversations to load the result.")
         except Exception:

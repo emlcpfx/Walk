@@ -109,6 +109,25 @@ class DirectSessionManager:
                 self._by_thread[info.external_session_id] = controller
         return controller, info
 
+    def fork_writer(
+        self,
+        control_method: str,
+        external_session_id: str,
+        cwd: Optional[str] = None,
+        model: Optional[str] = None,
+    ):
+        controller = self._controller_for(control_method)
+        try:
+            info = controller.fork_session(external_session_id, cwd=cwd, model=model)
+        except Exception:
+            if isinstance(controller, IdleCodexController):
+                controller.shutdown()
+            raise
+        if isinstance(controller, IdleCodexController):
+            with self._pool_lock:
+                self._by_thread[info.external_session_id] = controller
+        return controller, info
+
     def create_session(
         self,
         *,

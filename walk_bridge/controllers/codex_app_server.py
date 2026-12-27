@@ -730,6 +730,44 @@ class CodexAppServerController(SessionController):
             self._attached.add(resolved_id)
         return info
 
+    def fork_session(
+        self,
+        external_session_id: str,
+        cwd: Optional[str] = None,
+        model: Optional[str] = None,
+    ) -> ControllerSessionInfo:
+        if not external_session_id:
+            raise ValueError("external_session_id is required for fork_session")
+        self._ensure_started()
+        params: dict[str, Any] = {
+            "threadId": external_session_id,
+            "approvalPolicy": "on-request",
+            "approvalsReviewer": "user",
+            "excludeTurns": True,
+        }
+        if cwd:
+            params["cwd"] = cwd
+        if model:
+            params["model"] = model
+
+        result = self._send_request("thread/fork", params)
+        thread = result.get("thread") if isinstance(result, dict) else None
+        forked_id = str((thread or {}).get("id") or "")
+        if not forked_id or forked_id == external_session_id:
+            raise ControllerError("Codex fork returned an invalid thread. No prompt was sent.")
+        info = ControllerSessionInfo(
+            external_session_id=forked_id,
+            cwd=str((result or {}).get("cwd") or (thread or {}).get("cwd") or cwd or ""),
+            model=str((result or {}).get("model") or (thread or {}).get("model") or model or ""),
+            state="idle",
+            controller_instance_id=self.instance_id,
+            metadata={"thread": thread or {}, "forked_from": external_session_id},
+        )
+        with self._lock:
+            self._sessions[forked_id] = info
+            self._attached.add(forked_id)
+        return info
+
     def submit_turn(
         self,
         external_session_id: str,
@@ -995,6 +1033,13 @@ class IdleCodexController(CodexAppServerController):
         with self._operation:
             try:
                 return super().resume_session(external_session_id, cwd, model)
+            finally:
+                self._arm()
+
+    def fork_session(self, external_session_id: str, cwd=None, model=None):
+        with self._operation:
+            try:
+                return super().fork_session(external_session_id, cwd, model)
             finally:
                 self._arm()
 
