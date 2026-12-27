@@ -330,16 +330,23 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
 
     @app.get("/api/wrist")
     async def wrist_inbox(request: Request):
-        # Keep WCSession messages within its interactive payload limit.
+        # Keep WCSession messages within its interactive payload limit (1 latest reply per session).
         cookie_only = getattr(request.state, "cookie_only_auth", False)
         desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1 OR (s.is_subagent = 0 AND s.provider IN ('codex', 'claude'))"
         with router.store.db.connection() as conn:
             answers = conn.execute(f"""
                 SELECT m.id, m.session_id AS session, substr(m.markdown_text,1,520) AS body,
-                       substr(s.title,1,64) AS title, m.created_at AS date
-                FROM messages m JOIN sessions s ON m.session_id=s.id
-                WHERE m.role='assistant' AND (s.control_method='walk-app-server'
-                      {desktop_clause})
+                       substr(s.title,1,64) AS title, CAST(m.created_at AS TEXT) AS date
+                FROM messages m
+                JOIN sessions s ON m.session_id = s.id
+                JOIN (
+                    SELECT session_id, MAX(seq) AS max_seq
+                    FROM messages
+                    WHERE role = 'assistant'
+                    GROUP BY session_id
+                ) latest ON latest.session_id = m.session_id AND latest.max_seq = m.seq
+                WHERE m.role = 'assistant'
+                  AND (s.control_method = 'walk-app-server' {desktop_clause})
                 ORDER BY m.seq DESC LIMIT 10
             """).fetchall()
         return [dict(row) for row in answers]

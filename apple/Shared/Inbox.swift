@@ -222,112 +222,49 @@ struct Inbox: View {
         List {
             Section {
                 let active = currentCard ?? answers.first(where: { $0.id == speaker.selectedID }) ?? visibleConversations.first
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Image(systemName: speaker.error != nil ? "exclamationmark.triangle.fill"
-                              : (voice.isListening ? "mic.fill"
-                              : (quickSending ? "paperplane.fill"
-                              : (speaker.isPlaying ? "waveform"
-                              : (speaker.isPaused ? "pause.circle" : "dot.radiowaves.left.and.right")))))
-                            .foregroundStyle(speaker.error != nil ? .orange
-                                             : (voice.isListening ? .green
-                                             : (pocketWalkMode ? .green : .secondary)))
-                        Text(voice.isListening
-                             ? (voice.isRecording ? "Listening — reply + “send reply”, or “next”" : "Starting mic…")
-                             : (quickSending ? "Sending reply…"
-                             : (speaker.error != nil ? "Audio blocked"
-                             : (speaker.isPreparing ? "Preparing Kokoro audio…"
-                             : (speaker.isPlaying ? "Playing agent recap"
-                             : (speaker.isPaused ? "Paused — say “resume” or tap Play"
-                             : (pocketWalkMode ? "Live Feed — waiting for agent recaps" : "Live Feed paused")))))))
-                            .font(.footnote.weight(.semibold))
-                        Spacer()
-                        Toggle("Live", isOn: $pocketWalkMode)
-                            .labelsHidden()
-                            .tint(.green)
-                    }
-                    if let active {
-                        HStack(spacing: 6) {
-                            if let provider = active.provider, !provider.isEmpty {
-                                Text(provider.capitalized)
-                                    .font(.caption2.weight(.semibold))
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.15), in: Capsule())
-                            }
-                            Text(active.project ?? active.title)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                            if !autoplayQueue.isEmpty {
-                                Spacer()
-                                Text("+\(autoplayQueue.count) queued")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.secondary)
+                LiveFeedCard(
+                    active: active,
+                    pocketWalkMode: $pocketWalkMode,
+                    isListening: voice.isListening,
+                    isRecording: voice.isRecording,
+                    isSending: quickSending,
+                    isPreparing: speaker.isPreparing,
+                    isPlaying: speaker.isPlaying,
+                    isPaused: speaker.isPaused,
+                    speakerError: speaker.error,
+                    quickDraft: quickDraft,
+                    quickStatus: quickStatus,
+                    queuedCount: autoplayQueue.count,
+                    playButtonTitle: active.map { speaker.buttonTitle(for: $0.id) } ?? "Listen",
+                    playButtonIcon: active.map { speaker.buttonIcon(for: $0.id) } ?? "speaker.wave.2",
+                    rateLabel: speaker.rateLabel,
+                    onToggleMic: {
+                        guard let active else { return }
+                        currentCard = active
+                        if voice.isListening {
+                            voice.stop()
+                        } else {
+                            speaker.pause(deactivateSession: false)
+                            quickStatus = ""
+                            Task {
+                                await voice.start(
+                                    updating: $quickDraft,
+                                    automatic: false,
+                                    onSend: { Task { await sendQuickReply(for: active) } },
+                                    onCommand: { handleQuickCommand($0, for: active) }
+                                )
                             }
                         }
-                    }
-                    if !quickDraft.isEmpty {
-                        Text(quickDraft).font(.caption)
-                    }
-                    if let error = speaker.error {
-                        Text(error).font(.caption).foregroundStyle(.orange)
-                    } else if !quickStatus.isEmpty {
-                        Text(quickStatus).font(.caption).foregroundStyle(.secondary)
-                    }
-                    if let active {
-                        HStack(spacing: 12) {
-                            Button(voice.isListening ? "Stop mic" : "Reply",
-                                   systemImage: voice.isListening ? "stop.circle" : "mic.fill") {
-                                currentCard = active
-                                if voice.isListening {
-                                    voice.stop()
-                                } else {
-                                    speaker.pause(deactivateSession: false)
-                                    quickStatus = ""
-                                    Task {
-                                        await voice.start(
-                                            updating: $quickDraft,
-                                            automatic: false,
-                                            onSend: { Task { await sendQuickReply(for: active) } },
-                                            onCommand: { handleQuickCommand($0, for: active) }
-                                        )
-                                    }
-                                }
-                            }
-                            .font(.footnote.weight(.medium))
-                            .disabled(quickSending)
-                            Button(speaker.buttonTitle(for: active.id), systemImage: speaker.buttonIcon(for: active.id)) {
-                                voice.stop()
-                                toggleAudio(for: active)
-                            }
-                            .font(.footnote)
-                            .disabled(voice.isListening)
-                            if speaker.isPlaying || speaker.isPaused {
-                                Button("-10s", systemImage: "gobackward.10") {
-                                    speaker.skipBackward(10)
-                                }
-                                .labelStyle(.iconOnly)
-                                .font(.footnote)
-                                Button(speaker.rateLabel) {
-                                    speaker.cycleRate()
-                                }
-                                .font(.caption.monospacedDigit())
-                                .buttonStyle(.bordered)
-                            }
-                            if !autoplayQueue.isEmpty {
-                                Button("Next", systemImage: "forward.fill") {
-                                    skipToNextQueued()
-                                }
-                                .font(.footnote)
-                            }
-                            Spacer()
-                            NavigationLink("Thread", value: active)
-                                .font(.footnote)
-                        }
-                    }
-                }
-                .padding(.vertical, 4)
+                    },
+                    onTogglePlay: {
+                        guard let active else { return }
+                        voice.stop()
+                        toggleAudio(for: active)
+                    },
+                    onSkipBackward: { speaker.skipBackward(10) },
+                    onCycleRate: { speaker.cycleRate() },
+                    onNext: { skipToNextQueued() }
+                )
             }
             if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
             Section("Recent replies") {
@@ -348,15 +285,34 @@ struct Inbox: View {
                     NavigationLink(value: answer) {
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
-                                Text(answer.title).font(.caption).foregroundStyle(.cyan).lineLimit(1)
+                                if answer.listenedAt == nil {
+                                    Circle()
+                                        .fill(Color.accentColor)
+                                        .frame(width: 7, height: 7)
+                                }
+                                if let provider = answer.provider, !provider.isEmpty {
+                                    Text(provider.capitalized)
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Text(answer.project ?? answer.title)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.cyan)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
                                 if speaker.selectedID == answer.id && (speaker.isPlaying || speaker.isPreparing) {
                                     Image(systemName: "waveform")
                                         .font(.caption2)
                                         .foregroundStyle(Color.accentColor)
+                                } else {
+                                    Text(Self.formattedTimestamp(answer.date))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
                                 }
                             }
-                            Text(answer.body).lineLimit(3)
-                            Text(String(answer.date.prefix(16))).font(.caption2).foregroundStyle(.secondary)
+                            Text(answer.body)
+                                .font(.subheadline)
+                                .lineLimit(2)
                         }
                     }
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
@@ -637,6 +593,14 @@ struct Inbox: View {
         }
     }
 
+    private static func formattedTimestamp(_ raw: String) -> String {
+        if let epoch = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            let date = Date(timeIntervalSince1970: epoch)
+            return date.formatted(.relative(presentation: .numeric))
+        }
+        return String(raw.prefix(16))
+    }
+
     private func saveHiddenIDs() {
         let trimmed = Array(hiddenAnswerIDs.prefix(200))
         hiddenAnswerIDs = Set(trimmed)
@@ -680,7 +644,7 @@ struct Inbox: View {
     private var load: Task<Void, Never>?
     private var finishTask: Task<Void, Never>?
     private var player: AVAudioPlayer?
-    private nonisolated(unsafe) var routeObserver: NSObjectProtocol?
+    @ObservationIgnored private nonisolated(unsafe) var routeObserver: NSObjectProtocol?
     private var cache: [(id: String, data: Data)] = []
     private var autoplayedOrder: [String] = []
     #if os(iOS)

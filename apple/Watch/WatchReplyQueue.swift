@@ -23,6 +23,7 @@ import WatchKit
     private var advancing = false
     private var paused = false
     private var userPoppedToRoot = false
+    private var pendingNotificationAnswerID: String?
     private(set) var answers: [Answer] = []
     private(set) var error: String?
     private(set) var notificationWarning: String?
@@ -38,9 +39,30 @@ import WatchKit
     var desktop: String { saved.desktop }
     var ready: [Answer] { saved.ready }
 
+    private static var storageURL: URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let folder = dir.appendingPathComponent("WalkPrivate", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var mutableFolder = folder
+        try? mutableFolder.setResourceValues(values)
+        return folder.appendingPathComponent("watch_reply_queue.json")
+    }
+
     private override init() {
-        saved = UserDefaults.standard.data(forKey: Self.key)
-            .flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } ?? Saved()
+        if let url = Self.storageURL, let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(Saved.self, from: data) {
+            saved = decoded
+        } else if let legacy = UserDefaults.standard.data(forKey: Self.key),
+                  let decoded = try? JSONDecoder().decode(Saved.self, from: legacy) {
+            saved = decoded
+            UserDefaults.standard.removeObject(forKey: Self.key)
+        } else {
+            saved = Saved()
+        }
         super.init()
         advancing = !saved.ready.isEmpty
         UNUserNotificationCenter.current().delegate = self
@@ -68,6 +90,10 @@ import WatchKit
         active = value
         Link.shared.reportPresence(active: value)
         if active {
+            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+            if let pendingID = pendingNotificationAnswerID {
+                showNotificationReply(pendingID)
+            }
             speaker.resumePendingIfActive()
             if !userPoppedToRoot && path.isEmpty && !saved.ready.isEmpty {
                 advancing = true
@@ -195,9 +221,46 @@ import WatchKit
             speaker.stop()
             path = []
             save()
+            if let pendingID = pendingNotificationAnswerID {
+                showNotificationReply(pendingID)
+            }
             return
         }
-        for answer in snapshot.answers.reversed() { await enqueue(answer) }
+        let unseen = snapshot.answers.reversed().filter { !saved.seen.contains($0.id) }
+        guard !unseen.isEmpty else {
+            if let pendingID = pendingNotificationAnswerID {
+                showNotificationReply(pendingID)
+            }
+            return
+        }
+        // Only notify for genuinely recent replies (created within the last 3 minutes) so historical backfill never spams the Watch.
+        let freshUnseen = unseen.filter { Self.isRecent($0.date, within: 180) }
+        let staleUnseen = unseen.filter { !Self.isRecent($0.date, within: 180) }
+        if !staleUnseen.isEmpty {
+            saved.seen = Array((saved.seen + staleUnseen.map(\.id)).suffix(160))
+            save()
+        }
+        if freshUnseen.count > 2 {
+            for answer in freshUnseen {
+                await enqueue(answer, notify: false)
+            }
+            if !active, let latest = freshUnseen.last {
+                await postNotification(
+                    identifier: "walk.reply.summary",
+                    title: "Walk · \(freshUnseen.count) recaps ready",
+                    body: String(latest.body.prefix(160)),
+                    answerID: latest.id,
+                    sessionID: latest.session
+                )
+            }
+        } else {
+            for answer in freshUnseen {
+                await enqueue(answer, notify: true)
+            }
+        }
+        if let pendingID = pendingNotificationAnswerID {
+            showNotificationReply(pendingID)
+        }
     }
 
     func receive(_ update: WatchReplyUpdate) async {
@@ -266,7 +329,6 @@ import WatchKit
     ) async -> UNNotificationPresentationOptions {
         let isActive = await MainActor.run { self.active }
         if !isActive {
-            await MainActor.run { WKInterfaceDevice.current().play(.notification) }
             return [.banner, .list, .sound]
         }
         return []
@@ -276,8 +338,12 @@ import WatchKit
         _ center: UNUserNotificationCenter,
         didReceive response: UNNotificationResponse
     ) async {
-        let id = response.notification.request.identifier
-        await showNotificationReply(id)
+        let userInfo = response.notification.request.content.userInfo
+        let answerID = (userInfo["answerID"] as? String) ?? response.notification.request.identifier
+        await MainActor.run {
+            self.pendingNotificationAnswerID = answerID
+            self.showNotificationReply(answerID)
+        }
     }
 
     private func showNotificationReply(_ id: String) {
@@ -285,6 +351,7 @@ import WatchKit
             ?? answers.first(where: { $0.id == id })
             ?? saved.ready.first
         guard let target else { return }
+        pendingNotificationAnswerID = nil
         if let idx = saved.ready.firstIndex(where: { $0.id == target.id }), idx > 0 {
             let item = saved.ready.remove(at: idx)
             saved.ready.insert(item, at: 0)
@@ -300,10 +367,11 @@ import WatchKit
         }
     }
 
-    private func enqueue(_ answer: Answer) async {
+    private func enqueue(_ answer: Answer, notify: Bool = true) async {
         guard !saved.seen.contains(answer.id) else { return }
         let wasEmpty = saved.ready.isEmpty
-        saved.seen = Array((saved.seen + [answer.id]).suffix(120))
+        saved.seen = Array((saved.seen + [answer.id]).suffix(160))
+        saved.ready.removeAll { $0.session == answer.session }
         saved.ready.append(answer)
         save()
         userPoppedToRoot = false
@@ -311,17 +379,49 @@ import WatchKit
             advancing = true
             playNextIfReady()
         }
-        if !active {
-            WKInterfaceDevice.current().play(.notification)
-            let center = UNUserNotificationCenter.current()
-            let settings = await center.notificationSettings()
-            guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
-            let content = UNMutableNotificationContent()
-            content.title = answer.title.isEmpty ? "Walk reply" : "Walk · \(answer.title)"
-            content.body = String(answer.body.prefix(160))
-            content.sound = .default
-            try? await center.add(UNNotificationRequest(identifier: answer.id, content: content, trigger: nil))
+        if notify && !active {
+            await postNotification(
+                identifier: "walk.session.\(answer.session)",
+                title: answer.title.isEmpty ? "Walk reply" : "Walk · \(answer.title)",
+                body: String(answer.body.prefix(160)),
+                answerID: answer.id,
+                sessionID: answer.session
+            )
         }
+    }
+
+    private func postNotification(
+        identifier: String,
+        title: String,
+        body: String,
+        answerID: String,
+        sessionID: String
+    ) async {
+        let center = UNUserNotificationCenter.current()
+        let settings = await center.notificationSettings()
+        guard settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else { return }
+        let content = UNMutableNotificationContent()
+        content.title = title
+        content.body = body
+        content.sound = .default
+        content.userInfo = ["answerID": answerID, "sessionID": sessionID]
+        try? await center.add(UNNotificationRequest(identifier: identifier, content: content, trigger: nil))
+    }
+
+    private static func isRecent(_ rawDate: String, within seconds: TimeInterval) -> Bool {
+        let trimmed = rawDate.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let epoch = Double(trimmed) {
+            return Date().timeIntervalSince1970 - epoch <= seconds
+        }
+        let iso = ISO8601DateFormatter()
+        if let parsed = iso.date(from: trimmed) {
+            return Date().timeIntervalSince(parsed) <= seconds
+        }
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let parsed = iso.date(from: trimmed) {
+            return Date().timeIntervalSince(parsed) <= seconds
+        }
+        return false
     }
 
     private func playNextIfReady() {
@@ -336,6 +436,8 @@ import WatchKit
     }
 
     private func save() {
-        if let data = try? JSONEncoder().encode(saved) { UserDefaults.standard.set(data, forKey: Self.key) }
+        guard let url = Self.storageURL, let data = try? JSONEncoder().encode(saved) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        UserDefaults.standard.removeObject(forKey: Self.key)
     }
 }
