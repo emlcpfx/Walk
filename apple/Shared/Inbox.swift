@@ -5,11 +5,19 @@ import AVFoundation
 import WatchKit
 #endif
 
-struct Answer: Decodable, Identifiable {
+struct Answer: Codable, Hashable, Identifiable {
     let id, session, body, title, date: String
 }
 struct Page: Decodable { let body: String; let next: Int }
 struct WatchSpeechChunk: Codable { let bytes: Data?; let next: Int }
+struct WatchReplyUpdate: Codable {
+    let requestID: String
+    let sessionID: String
+    let desktop: String
+    var answer: Answer? = nil
+    var failed = false
+}
+struct WatchInboxSnapshot: Codable { let desktop: String; let answers: [Answer] }
 struct WalkError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
@@ -50,6 +58,16 @@ final class Link: NSObject, WCSessionDelegate {
     #endif
 
     #if os(watchOS)
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
+        if let data = userInfo["walkReply"] as? Data,
+           let update = try? JSONDecoder().decode(WatchReplyUpdate.self, from: data) {
+            Task { @MainActor in await WatchReplyQueue.shared.receive(update) }
+        } else if let data = userInfo["walkInbox"] as? Data,
+                  let snapshot = try? JSONDecoder().decode(WatchInboxSnapshot.self, from: data) {
+            Task { @MainActor in await WatchReplyQueue.shared.receiveInbox(snapshot) }
+        }
+    }
+
     func dictation(_ packet: DictationPacket) async throws -> DictationUpdate {
         guard WCSession.default.activationState == .activated, WCSession.default.isReachable else {
             throw WalkError(message: "Open Walk on the paired iPhone and try dictating again.")
@@ -93,7 +111,7 @@ struct Inbox: View {
                     #if os(iOS)
                     ConversationHistory(session: answer.session, replyTo: answer, title: answer.title)
                     #else
-                    Detail(answer: answer)
+                    Detail(answer: answer, queue: .shared)
                     #endif
                 } label: {
                     VStack(alignment:.leading, spacing:4) {
@@ -170,7 +188,7 @@ struct Inbox: View {
     }
 }
 #else
-@MainActor @Observable private final class WatchAnswerSpeaker: NSObject, AVAudioPlayerDelegate {
+@MainActor @Observable final class WatchAnswerSpeaker: NSObject, AVAudioPlayerDelegate {
     private var load: Task<Void, Never>?
     private var player: AVAudioPlayer?
     var isPreparing: Bool { load != nil }
@@ -178,6 +196,11 @@ struct Inbox: View {
 
     func toggle(_ answerID: String) {
         if load != nil || player != nil { stop(); return }
+        play(answerID)
+    }
+
+    func play(_ answerID: String) {
+        stop()
         error = nil
         load = Task {
             do {
@@ -251,16 +274,18 @@ struct Inbox: View {
 #if os(watchOS)
 struct Detail: View {
     let answer: Answer
+    let queue: WatchReplyQueue
     @State private var fullAnswer: String?
     @State private var draft = ""
     @State private var status = ""
     @State private var sending = false
     @State private var requestID = UUID().uuidString
     @State private var showingTranscript = false
-    @State private var speaker = WatchAnswerSpeaker()
     @State private var dictation = LiveWatchDictation()
     @State private var typing = false
+    @State private var systemDictation = false
     @Environment(\.scenePhase) private var scenePhase
+    private var speaker: WatchAnswerSpeaker { queue.speaker }
     var body: some View {
         ScrollView {
             VStack(alignment:.leading, spacing:10) {
@@ -279,10 +304,10 @@ struct Detail: View {
                             .accessibilityAddTraits(.updatesFrequently)
                     }
                     Button("Dictate reply", systemImage: "mic", action: startLiveReply)
-                        .disabled(sending)
+                        .disabled(sending || queue.isWaiting(in: answer.session))
                     Button("System dictation", action: dictateReply)
                         .font(.caption)
-                        .disabled(sending)
+                        .disabled(sending || queue.isWaiting(in: answer.session))
                     Button(typing ? "Hide text entry" : "Type or edit reply", systemImage: "keyboard") {
                         typing.toggle()
                     }.font(.caption)
@@ -293,10 +318,18 @@ struct Detail: View {
                     if !draft.isEmpty {
                         if !typing { Text(draft).font(.caption) }
                         Button("Send reply") { Task { await send() } }
-                            .disabled(sending || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            .disabled(sending || queue.isWaiting(in: answer.session)
+                                      || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
                 if !status.isEmpty { Text(status).font(.caption) }
+                if queue.isWaiting(in: answer.session) { ProgressView("Waiting for a reply…") }
+                if queue.ready.count > 1 {
+                    Text("\(queue.ready.count - 1) more in Queue").font(.caption).foregroundStyle(.secondary)
+                }
+                if queue.ready.first?.id == answer.id {
+                    Button("Next in Queue") { queue.advance(after: answer) }.font(.caption)
+                }
                 if let error = speaker.error { Text(error).font(.caption) }
                 Button(speaker.isPreparing ? "Cancel audio" : "Listen / Stop", systemImage: "speaker.wave.2") {
                     speaker.toggle(answer.id)
@@ -311,14 +344,17 @@ struct Detail: View {
                 }
             }.padding(.horizontal,6)
         }.onDisappear {
-            speaker.stop()
             dictation.interrupt()
+            queue.setEditing(false)
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { dictation.interrupt() }
         }
         .onChange(of: dictation.isListening) { _, listening in
             if !listening && !dictation.transcript.isEmpty { draft = dictation.transcript }
+        }
+        .onChange(of: dictation.isListening || typing || systemDictation || !draft.isEmpty) { _, active in
+            queue.setEditing(active)
         }
         .task {
             do {
@@ -355,7 +391,9 @@ struct Detail: View {
             return
         }
         speaker.stop()
+        systemDictation = true
         controller.presentTextInputController(withSuggestions: nil, allowedInputMode: .plain) { results in
+            systemDictation = false
             guard let text = results?.first as? String else { return }
             acceptDictation(text)
         }
@@ -377,13 +415,22 @@ struct Detail: View {
     }
 
     @MainActor func send() async {
-        guard !sending, !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        guard !sending, !queue.isWaiting(in: answer.session),
+              !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         sending=true; defer { sending=false }
+        let pending = WatchReplyUpdate(requestID: requestID, sessionID: answer.session, desktop: queue.desktop)
+        queue.setSending(true)
+        defer { queue.setSending(false) }
         do {
             _ = try await Link.shared.request(["action":"reply","message_id":answer.id,"session_id":answer.session,
-                                                "text":draft,"request_id":requestID])
-            status="Accepted by Walk. Refresh Answers for the response."
-            draft="";requestID=UUID().uuidString
+                                                "text":draft,"request_id":requestID,"watch_delivery":"1",
+                                                "desktop":queue.desktop])
+            status = ""
+            queue.accepted(pending, after: answer)
+            draft = ""
+            typing = false
+            queue.setEditing(false)
+            requestID = UUID().uuidString
         } catch { status=error.localizedDescription + " Check history before retrying." }
     }
 }

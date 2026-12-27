@@ -57,6 +57,12 @@ enum PhoneAPI {
         switch packet["action"] {
         case "speech":
             return try await WatchSpeechRelay.shared.chunk(packet)
+        case "watchInbox":
+            return try await PhoneWatchReplies.shared.watchInbox()
+        case "watchReplyStatus":
+            return try await PhoneWatchReplies.shared.status(packet)
+        case "reply" where packet["watch_delivery"] == "1":
+            return try await PhoneWatchReplies.shared.submit(packet)
         case "siriAsk":
             let answer = try await SiriWalk.ask(packet["text"] ?? "")
             return try JSONEncoder().encode(answer)
@@ -324,8 +330,14 @@ private actor WatchSpeechRelay {
                     }
                     Inbox().id(refreshID)
                 }
-                .onChange(of: scenePhase) { _, phase in
-                    if phase == .active { needsWatchDictationPermission = PhoneDictation.needsPermission }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    if phase == .active {
+                        needsWatchDictationPermission = PhoneDictation.needsPermission
+                    }
+                }
+                .task(id: scenePhase) {
+                    guard scenePhase == .active else { return }
+                    await PhoneWatchReplies.shared.pollWhileForeground()
                 }
                 .onChange(of: requestedRoute, initial: true) { _, value in
                     guard let route = WalkRoute(rawValue: value) else { return }
@@ -355,6 +367,9 @@ private actor WatchSpeechRelay {
                     }
                 }
             }
+        }
+        .backgroundTask(.appRefresh(PhoneWatchReplies.taskID)) {
+            await PhoneWatchReplies.shared.backgroundRefresh()
         }
     }
 }

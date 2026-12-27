@@ -29,6 +29,10 @@ targets:
         NSLocalNetworkUsageDescription: Connect to your Walk desktop through your private network.
         NSSpeechRecognitionUsageDescription: Transcribe Walk messages and searches on this iPhone.
         NSMicrophoneUsageDescription: Dictate Walk messages and searches.
+        BGTaskSchedulerPermittedIdentifiers:
+          - $(PRODUCT_BUNDLE_IDENTIFIER).watch-replies
+        UIBackgroundModes:
+          - fetch
     dependencies:
       - target: WalkWatch
         embed: true
