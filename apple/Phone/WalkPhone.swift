@@ -316,7 +316,7 @@ actor WatchSpeechRelay {
         }
 
         guard offset < audio.count else { throw WalkError(message: "Invalid audio position.") }
-        let end = min(offset + 49_152, audio.count)
+        let end = min(offset + 16_384, audio.count)
         let next = end == audio.count ? 0 : end
         if next == 0 && inFlight.isEmpty {
             await WatchSpeechBackgroundGuard.shared.releaseSoon()

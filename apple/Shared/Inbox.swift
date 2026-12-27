@@ -72,6 +72,12 @@ final class Link: NSObject, WCSessionDelegate {
             replyHandler(["error":"Invalid request"]); return
         }
         let action = packet["action"]
+        if action == "watchDiagnostic" {
+            let detail = String((packet["detail"] ?? "").prefix(240))
+            UserDefaults.standard.set(detail, forKey: "lastWatchSpeechDiagnostic")
+            replyHandler(["data": Data("{}".utf8)])
+            return
+        }
         if action == "watchPresence" {
             let active = packet["active"] != "0"
             Task { @MainActor in WatchPresence.shared.noteActivity(active: active) }
@@ -86,7 +92,14 @@ final class Link: NSObject, WCSessionDelegate {
             do {
                 let data = try await request(packet)
                 replyHandler(["data": data])
-            } catch { replyHandler(["error":error.localizedDescription]) }
+            } catch {
+                let nsError = error as NSError
+                UserDefaults.standard.set(
+                    "iOS \(action ?? "?"): \(nsError.domain) \(nsError.code) \(error.localizedDescription)",
+                    forKey: "lastWatchSpeechDiagnostic"
+                )
+                replyHandler(["error":error.localizedDescription])
+            }
         }
     }
     #endif
@@ -119,6 +132,12 @@ final class Link: NSObject, WCSessionDelegate {
     func reportPresence(active: Bool) {
         guard WCSession.default.activationState == .activated, WCSession.default.isReachable else { return }
         WCSession.default.sendMessage(["action": "watchPresence", "active": active ? "1" : "0"],
+                                      replyHandler: nil, errorHandler: nil)
+    }
+
+    func reportDiagnostic(_ detail: String) {
+        guard WCSession.default.activationState == .activated, WCSession.default.isReachable else { return }
+        WCSession.default.sendMessage(["action": "watchDiagnostic", "detail": String(detail.prefix(240))],
                                       replyHandler: nil, errorHandler: nil)
     }
 
@@ -659,7 +678,12 @@ struct Inbox: View {
                 load = nil
                 try await activateAudioSession()
                 try Task.checkCancellation()
-                let player = try AVAudioPlayer(data: data, fileTypeHint: AVFileType.mp3.rawValue)
+                let player: AVAudioPlayer
+                if let hinted = try? AVAudioPlayer(data: data, fileTypeHint: AVFileType.mp3.rawValue) {
+                    player = hinted
+                } else {
+                    player = try AVAudioPlayer(data: data)
+                }
                 player.delegate = self
                 player.prepareToPlay()
                 self.player = player
@@ -676,6 +700,10 @@ struct Inbox: View {
                 isPlaying = false
                 isPaused = false
                 let raw = error.localizedDescription
+                #if os(watchOS)
+                let nsError = error as NSError
+                Link.shared.reportDiagnostic("watch \(nsError.domain) \(nsError.code): \(raw)")
+                #endif
                 self.error = raw.localizedCaseInsensitiveContains("kokoro")
                     ? raw
                     : "Kokoro unavailable: \(raw)"
@@ -732,25 +760,13 @@ struct Inbox: View {
         let externalPorts: Set<AVAudioSession.Port> = [
             .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .headphones, .headsetMic, .airPlay
         ]
-        var hasExternalRoute = session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
-            || (session.availableInputs ?? []).contains(where: { externalPorts.contains($0.portType) })
-        if !hasExternalRoute {
-            if #available(watchOS 11.0, *) {
-                try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .allowBluetoothHFP])
-            } else {
-                try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
-            }
-            hasExternalRoute = session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
-                || (session.availableInputs ?? []).contains(where: { externalPorts.contains($0.portType) })
-        }
-        try session.setCategory(.playback, mode: .spokenAudio, policy: .default, options: [])
+        try session.setCategory(.playback, mode: .default, policy: .default)
         try session.setActive(true)
-        if !hasExternalRoute {
-            hasExternalRoute = session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
-        }
+        let hasExternalRoute = session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
+            || (session.availableInputs ?? []).contains(where: { externalPorts.contains($0.portType) })
         if hasExternalRoute {
             do {
-                try session.setCategory(.playback, mode: .spokenAudio, policy: .longFormAudio, options: [])
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
                     session.activate(options: []) { activated, error in
                         if activated && error == nil {
@@ -761,7 +777,7 @@ struct Inbox: View {
                     }
                 }
             } catch {
-                try session.setCategory(.playback, mode: .spokenAudio, policy: .default, options: [])
+                try session.setCategory(.playback, mode: .default, policy: .default)
                 try session.setActive(true)
             }
         }

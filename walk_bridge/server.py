@@ -343,6 +343,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
         try:
             path = await _synthesize_wrist_speech(req.text)
         except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.TimeoutExpired) as exc:
+            logging.getLogger(__name__).warning("Wrist speech synthesis failed: %s", exc)
             raise HTTPException(503, "Kokoro playback is unavailable on the bridge.") from exc
         return FileResponse(path, media_type="audio/mpeg")
 
