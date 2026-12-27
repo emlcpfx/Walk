@@ -22,6 +22,8 @@ struct LiveFeedCard: View {
     let onCycleRate: () -> Void
     let onNext: () -> Void
 
+    @Namespace private var dockNamespace
+
     private var statusIcon: String {
         if speakerError != nil { return "exclamationmark.triangle.fill" }
         if isListening { return "mic.fill" }
@@ -50,14 +52,44 @@ struct LiveFeedCard: View {
     }
 
     var body: some View {
+        if #available(iOS 26, *) {
+            GlassEffectContainer(spacing: 12) {
+                dockContent(useGlassButtons: true)
+                    .padding()
+                    .glassEffect(.regular.interactive(), in: .rect(cornerRadius: 24))
+                    .glassEffectID(dockMorphID, in: dockNamespace)
+            }
+            .padding(.horizontal)
+            .padding(.bottom, 8)
+            .animation(.snappy, value: dockMorphID)
+        } else {
+            dockContent(useGlassButtons: false)
+                .padding()
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24))
+                .padding(.horizontal)
+                .padding(.bottom, 8)
+        }
+    }
+
+    private var dockMorphID: String {
+        if isListening { return "listening" }
+        if isPlaying { return "playing" }
+        if isPreparing { return "preparing" }
+        return "idle"
+    }
+
+    private func dockContent(useGlassButtons: Bool) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Image(systemName: statusIcon)
-                    .foregroundStyle(statusColor)
-                    .symbolEffect(.pulse, isActive: isListening || isPlaying)
-                Text(statusText)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(2)
+                Label {
+                    Text(statusText)
+                        .font(.subheadline.bold())
+                        .lineLimit(2)
+                } icon: {
+                    Image(systemName: statusIcon)
+                        .foregroundStyle(statusColor)
+                        .symbolEffect(.pulse, isActive: isListening || isPlaying)
+                }
                 Spacer(minLength: 8)
                 Toggle("Live Feed", isOn: $pocketWalkMode)
                     .labelsHidden()
@@ -66,22 +98,22 @@ struct LiveFeedCard: View {
             }
 
             if let active {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     if let provider = active.provider, !provider.isEmpty {
                         Text(provider.capitalized)
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.15), in: Capsule())
+                            .font(.caption.bold())
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(.tint.opacity(0.16), in: Capsule())
                     }
                     Text(active.project ?? active.title)
-                        .font(.caption)
+                        .font(.footnote)
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                     if queuedCount > 0 {
                         Spacer()
                         Text("+\(queuedCount) queued")
-                            .font(.caption2.weight(.medium))
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
@@ -90,59 +122,98 @@ struct LiveFeedCard: View {
             if !quickDraft.isEmpty {
                 Text(quickDraft)
                     .font(.callout)
-                    .padding(8)
+                    .padding(10)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+                    .background(.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
             }
 
             if let speakerError {
                 Text(speakerError)
-                    .font(.caption)
+                    .font(.footnote)
                     .foregroundStyle(.orange)
             } else if !quickStatus.isEmpty {
                 Text(quickStatus)
-                    .font(.caption)
+                    .font(.footnote)
                     .foregroundStyle(.secondary)
             }
 
             if let active {
-                HStack(spacing: 10) {
-                    Button(isListening ? "Stop mic" : "Reply",
-                           systemImage: isListening ? "stop.circle.fill" : "mic.fill",
-                           action: onToggleMic)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .disabled(isSending)
-
-                    Button(playButtonTitle, systemImage: playButtonIcon, action: onTogglePlay)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(isListening)
-
-                    if isPlaying || isPaused {
-                        Button("Skip back 10 seconds", systemImage: "gobackward.10", action: onSkipBackward)
-                            .labelStyle(.iconOnly)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        Button("Playback speed \(rateLabel)", action: onCycleRate)
-                            .font(.caption.monospacedDigit().weight(.medium))
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .accessibilityLabel("Playback speed \(rateLabel)")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 10) {
+                        dockButtons(active: active, useGlassButtons: useGlassButtons)
                     }
-
-                    if queuedCount > 0 {
-                        Button("Next", systemImage: "forward.fill", action: onNext)
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 10) {
+                            primaryButtons(active: active, useGlassButtons: useGlassButtons)
+                        }
+                        HStack(spacing: 10) {
+                            secondaryButtons(active: active, useGlassButtons: useGlassButtons)
+                        }
                     }
-
-                    Spacer(minLength: 4)
-                    NavigationLink("Thread", value: active)
-                        .font(.footnote)
                 }
             }
         }
-        .padding(.vertical, 4)
+    }
+
+    @ViewBuilder
+    private func dockButtons(active: Answer, useGlassButtons: Bool) -> some View {
+        primaryButtons(active: active, useGlassButtons: useGlassButtons)
+        secondaryButtons(active: active, useGlassButtons: useGlassButtons)
+        Spacer(minLength: 4)
+        NavigationLink("Thread", value: active)
+            .font(.footnote.bold())
+            .frame(minWidth: 44, minHeight: 44)
+    }
+
+    @ViewBuilder
+    private func primaryButtons(active: Answer, useGlassButtons: Bool) -> some View {
+        if #available(iOS 26, *), useGlassButtons {
+            Button(isListening ? "Stop mic" : "Reply",
+                   systemImage: isListening ? "stop.circle.fill" : "mic.fill",
+                   action: onToggleMic)
+                .buttonStyle(.glassProminent)
+                .frame(minWidth: 44, minHeight: 44)
+                .disabled(isSending)
+
+            Button(playButtonTitle, systemImage: playButtonIcon, action: onTogglePlay)
+                .buttonStyle(.glass)
+                .frame(minWidth: 44, minHeight: 44)
+                .disabled(isListening)
+        } else {
+            Button(isListening ? "Stop mic" : "Reply",
+                   systemImage: isListening ? "stop.circle.fill" : "mic.fill",
+                   action: onToggleMic)
+                .buttonStyle(.borderedProminent)
+                .frame(minWidth: 44, minHeight: 44)
+                .disabled(isSending)
+
+            Button(playButtonTitle, systemImage: playButtonIcon, action: onTogglePlay)
+                .buttonStyle(.bordered)
+                .frame(minWidth: 44, minHeight: 44)
+                .disabled(isListening)
+        }
+    }
+
+    @ViewBuilder
+    private func secondaryButtons(active: Answer, useGlassButtons: Bool) -> some View {
+        if isPlaying || isPaused {
+            Button("Skip back 10 seconds", systemImage: "gobackward.10", action: onSkipBackward)
+                .labelStyle(.iconOnly)
+                .buttonStyle(.bordered)
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityLabel("Skip back 10 seconds")
+
+            Button("Playback speed \(rateLabel)", action: onCycleRate)
+                .font(.footnote.monospacedDigit().bold())
+                .buttonStyle(.bordered)
+                .frame(minWidth: 44, minHeight: 44)
+                .accessibilityLabel("Playback speed \(rateLabel)")
+        }
+
+        if queuedCount > 0 {
+            Button("Next", systemImage: "forward.fill", action: onNext)
+                .buttonStyle(.bordered)
+                .frame(minWidth: 44, minHeight: 44)
+        }
     }
 }

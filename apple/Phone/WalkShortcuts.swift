@@ -84,8 +84,8 @@ enum SiriWalk {
 }
 
 struct AskWalkIntent: AppIntent {
-    static var title: LocalizedStringResource = "Ask Walk"
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Ask Walk"
+    static let openAppWhenRun = true
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
     @Parameter(title: "Message", requestValueDialog: "What would you like to ask?")
     var message: String
@@ -106,7 +106,7 @@ struct AskWalkIntent: AppIntent {
 }
 
 struct ReadWalkIntent: AppIntent {
-    static var title: LocalizedStringResource = "Read Walk Answer"
+    static let title: LocalizedStringResource = "Read Walk Answer"
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let answer = try await SiriWalk.read()
@@ -115,7 +115,7 @@ struct ReadWalkIntent: AppIntent {
 }
 
 struct AskLocalWalkIntent: AppIntent {
-    static var title: LocalizedStringResource = "Ask Walk on iPhone"
+    static let title: LocalizedStringResource = "Ask Walk on iPhone"
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
     @Parameter(title: "Message", requestValueDialog: "What would you like to ask Walk?")
     var message: String
@@ -127,8 +127,8 @@ struct AskLocalWalkIntent: AppIntent {
 }
 
 struct OpenWalkConversationIntent: AppIntent {
-    static var title: LocalizedStringResource = "Open Walk Conversation"
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Open Walk Conversation"
+    static let openAppWhenRun = true
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
 
     func perform() async throws -> some IntentResult {
@@ -139,8 +139,8 @@ struct OpenWalkConversationIntent: AppIntent {
 }
 
 struct ShowWalkConversationsIntent: AppIntent {
-    static var title: LocalizedStringResource = "Show Walk Conversations"
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Show Walk Conversations"
+    static let openAppWhenRun = true
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
 
     func perform() async throws -> some IntentResult {
@@ -150,8 +150,8 @@ struct ShowWalkConversationsIntent: AppIntent {
 }
 
 struct StartWalkVoiceModeIntent: AppIntent {
-    static var title: LocalizedStringResource = "Start Walk Voice Mode"
-    static var openAppWhenRun = true
+    static let title: LocalizedStringResource = "Start Walk Voice Mode"
+    static let openAppWhenRun = true
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
 
     func perform() async throws -> some IntentResult {

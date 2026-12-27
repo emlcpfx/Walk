@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import Security
 
-struct MacPairing: Codable, Identifiable {
+struct MacPairing: Codable, Identifiable, Sendable {
     let url: URL
     let certificate: Data
     let password: String
@@ -15,8 +15,8 @@ struct MacPairing: Codable, Identifiable {
     }
 
     private static let lock = NSLock()
-    private static var cached: MacPairing?
-    private static var loadedFromKeychain = false
+    private nonisolated(unsafe) static var cached: MacPairing?
+    private nonisolated(unsafe) static var loadedFromKeychain = false
 
     private static var keychainQuery: [String: Any] {
         [

@@ -6,7 +6,7 @@ options:
 settings:
   base:
     ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
-    SWIFT_VERSION: "5.0"
+    SWIFT_VERSION: "6.0"
     WALK_BUNDLE_ID: org.walkbridge.app
     CODE_SIGN_STYLE: Automatic
     MARKETING_VERSION: "1.0"

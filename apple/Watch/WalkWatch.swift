@@ -19,7 +19,7 @@ import WatchConnectivity
                         Text(error).font(.caption).foregroundStyle(.orange)
                     }
                     if let warning = queue.notificationWarning {
-                        Text(warning).font(.caption2).foregroundStyle(.secondary)
+                        Text(warning).font(.footnote).foregroundStyle(.secondary)
                     }
                     if !queue.ready.isEmpty {
                         Section("Queue") {
@@ -31,7 +31,10 @@ import WatchConnectivity
                     }
                     Section("Answers") {
                         ForEach(queue.answers) { answer in answerLink(answer) }
-                        if queue.answers.isEmpty { Text("No answers yet. Start a conversation on iPhone.") }
+                        if queue.answers.isEmpty {
+                            ContentUnavailableView("No Answers", systemImage: "waveform",
+                                                   description: Text("Start a conversation on iPhone or wait for an agent recap."))
+                        }
                     }
                     Button("Refresh") { Task { await queue.sync() } }
                     if queue.canEnableNotifications {

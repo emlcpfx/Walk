@@ -15,7 +15,7 @@ private func siriOnPhone(_ packet: [String: String]) async throws -> String {
 }
 
 struct WristAskWalkIntent: AppIntent {
-    static var title: LocalizedStringResource = "Ask Walk"
+    static let title: LocalizedStringResource = "Ask Walk"
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
     @Parameter(title: "Message", requestValueDialog: "What would you like to ask?")
     var message: String
@@ -27,7 +27,7 @@ struct WristAskWalkIntent: AppIntent {
 }
 
 struct WristReadWalkIntent: AppIntent {
-    static var title: LocalizedStringResource = "Read Walk Answer"
+    static let title: LocalizedStringResource = "Read Walk Answer"
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {

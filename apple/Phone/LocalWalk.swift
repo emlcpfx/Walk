@@ -211,7 +211,7 @@ struct LocalWalkView: View {
                                 }
                             }
                             .padding(12)
-                            .background(isUser ? Color.accentColor.opacity(0.1) : Color(uiColor: .secondarySystemBackground),
+                            .background(isUser ? Color.accentColor.opacity(0.1) : Color.secondary.opacity(0.12),
                                         in: RoundedRectangle(cornerRadius: 14))
                             .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
                         }
