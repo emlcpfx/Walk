@@ -371,6 +371,24 @@ struct ConversationHistory: View {
             if older || !loaded { more = page.messages.count == 40 }
             loaded = true
 
+            if let turn = pending, !submitting {
+                if page.failed_request_id == turn.id {
+                    pending = nil
+                    draft = turn.text
+                    isBlocked = true
+                    status = page.failed_error ?? "The assistant couldn’t complete this turn."
+                } else if let sent = sentMessageSequence(turn),
+                          rows.contains(where: { $0.role == "assistant" && $0.seq > sent }) {
+                    pending = nil
+                    isBlocked = false
+                    status = ""
+                } else if page.execution_state == "waiting_for_approval" {
+                    status = "Waiting for approval on the desktop."
+                } else if page.execution_state == "running" {
+                    status = "The assistant is working…"
+                }
+            }
+
             let assistantMessages = rows.filter { $0.role == "assistant" }
             if !wasLoaded {
                 seenAssistantIDs = Set(assistantMessages.map(\.id))
@@ -392,24 +410,6 @@ struct ConversationHistory: View {
                 }
             } else {
                 seenAssistantIDs.formUnion(assistantMessages.map(\.id))
-            }
-
-            if let turn = pending, !submitting {
-                if page.failed_request_id == turn.id {
-                    pending = nil
-                    draft = turn.text
-                    isBlocked = true
-                    status = page.failed_error ?? "The assistant couldn’t complete this turn."
-                } else if let sent = sentMessageSequence(turn),
-                          rows.contains(where: { $0.role == "assistant" && $0.seq > sent }) {
-                    pending = nil
-                    isBlocked = false
-                    status = ""
-                } else if page.execution_state == "waiting_for_approval" {
-                    status = "Waiting for approval on the desktop."
-                } else if page.execution_state == "running" {
-                    status = "The assistant is working…"
-                }
             }
         } catch {
             if !Task.isCancelled {
