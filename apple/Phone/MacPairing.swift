@@ -38,7 +38,12 @@ struct MacPairing: Codable {
         return try? decoder.decode(Self.self, from: data)
     }()
 
-    static let session = URLSession(configuration: .ephemeral, delegate: MacTrust(), delegateQueue: nil)
+    static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
+        return URLSession(configuration: config, delegate: MacTrust(), delegateQueue: nil)
+    }()
 }
 
 final class MacTrust: NSObject, URLSessionTaskDelegate {

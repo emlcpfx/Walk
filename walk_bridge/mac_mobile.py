@@ -1,5 +1,7 @@
 """Private local TLS endpoint for an iPhone paired using Xcode device services."""
+import logging
 import os
+import threading
 from pathlib import Path
 
 import uvicorn
@@ -7,6 +9,14 @@ from fastapi.responses import Response
 
 from .config import BridgeConfig
 from .server import create_app
+
+
+def _warmup_kokoro(app) -> None:
+    try:
+        app.state.router.tts.warmup()
+        app.state.router.tts.synthesize_mp3("Ready.")
+    except Exception:
+        logging.getLogger(__name__).warning("Kokoro warmup skipped", exc_info=True)
 
 
 def main():
@@ -26,6 +36,9 @@ def main():
         ):
             return Response(status_code=403)
         return await call_next(request)
+
+    if cfg.kokoro_python.exists():
+        threading.Thread(target=_warmup_kokoro, args=(app,), daemon=True).start()
 
     uvicorn.run(app, host=os.environ["WALK_MAC_ADDRESS"], port=int(os.getenv("WALK_MAC_PORT", "18770")),
                 ssl_certfile=str(root / "phone.crt"), ssl_keyfile=str(root / "phone.key"),

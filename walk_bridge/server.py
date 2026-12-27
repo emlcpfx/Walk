@@ -5,12 +5,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import dataclasses
+import hashlib
 import logging
 import secrets
 import subprocess
 import hmac
 import time
 import threading
+from collections import OrderedDict
 from fastapi.responses import Response
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -281,9 +283,8 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
         text = msg["markdown_text"]
         return {"body": text[offset:offset+3000], "next": offset+3000 if len(text)>offset+3000 else 0}
 
-    @app.post("/api/wrist/speech")
-    async def wrist_speech(req: WristSpeech):
-        paragraphs, _ = markdown_to_speech_paragraphs(req.text)
+    def _format_wrist_speech_text(raw: str) -> str:
+        paragraphs, _ = markdown_to_speech_paragraphs(raw)
         formatted = []
         for para in paragraphs:
             s = " ".join(para.split()).strip()
@@ -292,11 +293,55 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
             if s[-1] not in ".!?:;":
                 s += "."
             formatted.append(s)
-        text = "\n".join(formatted) if formatted else clean_for_speech(req.text, max_chars=None)
+        return "\n".join(formatted) if formatted else clean_for_speech(raw, max_chars=None)
+
+    wrist_speech_cache: OrderedDict[str, Path] = OrderedDict()
+    wrist_speech_locks: dict[str, asyncio.Lock] = {}
+
+    async def _synthesize_wrist_speech(raw_text: str) -> Path:
+        text = _format_wrist_speech_text(raw_text)
+        if not text:
+            raise ValueError("There is no text to read.")
+        key = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        lock = wrist_speech_locks.setdefault(key, asyncio.Lock())
+        try:
+            async with lock:
+                cached = wrist_speech_cache.get(key)
+                if cached is not None and cached.exists() and cached.stat().st_size > 0:
+                    wrist_speech_cache.move_to_end(key)
+                    return cached
+                path = await asyncio.to_thread(router.tts.synthesize_mp3, text)
+                wrist_speech_cache[key] = path
+                wrist_speech_cache.move_to_end(key)
+                while len(wrist_speech_cache) > 32:
+                    wrist_speech_cache.popitem(last=False)
+                return path
+        finally:
+            if wrist_speech_locks.get(key) is lock and not lock.locked():
+                wrist_speech_locks.pop(key, None)
+
+    async def _safe_prewarm(raw_text: str) -> None:
+        try:
+            await _synthesize_wrist_speech(raw_text)
+        except Exception:
+            logging.getLogger(__name__).debug("Wrist speech prewarm skipped", exc_info=True)
+
+    def _prewarm_latest_assistant(session_id: str) -> None:
+        try:
+            recent = router.store.get_messages(session_id, limit=4, latest=True)
+            latest = next((m for m in reversed(recent) if m.get("role") == "assistant" and m.get("markdown_text")), None)
+            if latest:
+                asyncio.create_task(_safe_prewarm(latest["markdown_text"]))
+        except Exception:
+            logging.getLogger(__name__).debug("Unable to schedule speech prewarm", exc_info=True)
+
+    @app.post("/api/wrist/speech")
+    async def wrist_speech(req: WristSpeech):
+        text = _format_wrist_speech_text(req.text)
         if not text:
             raise HTTPException(400, "There is no text to read.")
         try:
-            path = await asyncio.to_thread(router.tts.synthesize_mp3, text)
+            path = await _synthesize_wrist_speech(req.text)
         except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.TimeoutExpired) as exc:
             raise HTTPException(503, "Kokoro playback is unavailable on the bridge.") from exc
         return FileResponse(path, media_type="audio/mpeg")
@@ -348,6 +393,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
                 if desktop and session["meta"].get("desktop"):
                     await asyncio.to_thread(desktop.turn, DesktopTurn(provider=session["provider"],
                         thread=session["external_session_id"], prompt=text, request_id=rid))
+                    _prewarm_latest_assistant(req.session_id)
                     return
                 await asyncio.to_thread(router.direct.submit_turn, req.session_id, text,
                                         request_id=rid, input_method="voice")

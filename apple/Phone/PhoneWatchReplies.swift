@@ -45,6 +45,9 @@ import WatchConnectivity
             schedule()
             resume()
         }
+        if let head = snapshot.answers.first {
+            Task { await WatchSpeechRelay.shared.prewarm(head.id) }
+        }
         return try JSONEncoder().encode(snapshot)
     }
 
@@ -190,6 +193,9 @@ import WatchConnectivity
         if session.isReachable {
             session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
         }
+        if let latest = newAnswers.first {
+            Task { await WatchSpeechRelay.shared.prewarm(latest.id) }
+        }
         saved.inboxIDs = Array(((saved.inboxIDs ?? []) + newAnswers.map(\.id)).suffix(120))
         save()
     }
@@ -207,6 +213,9 @@ import WatchConnectivity
         saved.jobs.removeAll { $0.update.requestID == update.requestID }
         saved.completed = Array((saved.completed + [update]).suffix(32))
         save()
+        if let answer {
+            Task { await WatchSpeechRelay.shared.prewarm(answer.id) }
+        }
         let session = WCSession.default
         if session.activationState == .activated, let data = try? JSONEncoder().encode(update) {
             let payload = ["walkReply": data]

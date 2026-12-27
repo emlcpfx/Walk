@@ -189,7 +189,11 @@ private final class PCMBufferQueue: @unchecked Sendable {
     private func microphone() throws -> PCMBufferQueue {
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .default)
+            if #available(watchOS 11.0, *) {
+                try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothHFP, .allowBluetoothA2DP])
+            } else {
+                try session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
+            }
             try session.setActive(true)
         } catch {
             throw WalkError(message: "Couldn’t start the Watch microphone. \(error.localizedDescription)")

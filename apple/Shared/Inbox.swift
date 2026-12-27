@@ -657,11 +657,11 @@ struct Inbox: View {
                 }
                 #endif
                 load = nil
-                let player = try AVAudioPlayer(data: data)
-                player.delegate = self
-                player.prepareToPlay()
                 try await activateAudioSession()
                 try Task.checkCancellation()
+                let player = try AVAudioPlayer(data: data, fileTypeHint: AVFileType.mp3.rawValue)
+                player.delegate = self
+                player.prepareToPlay()
                 self.player = player
                 updateActiveRoute()
                 guard player.play() else {
@@ -729,22 +729,41 @@ struct Inbox: View {
         try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
         #else
-        try session.setCategory(.playback, mode: .spokenAudio, policy: .longFormAudio, options: [])
-        do {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                session.activate(options: []) { activated, error in
-                    if activated && error == nil {
-                        continuation.resume()
-                    } else {
-                        continuation.resume(throwing: error ?? WalkError(message: "No audio output route is available on Watch."))
+        let externalPorts: Set<AVAudioSession.Port> = [
+            .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .headphones, .headsetMic, .airPlay
+        ]
+        var hasExternalRoute = session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
+            || (session.availableInputs ?? []).contains(where: { externalPorts.contains($0.portType) })
+        if !hasExternalRoute {
+            if #available(watchOS 11.0, *) {
+                try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP, .allowBluetoothHFP])
+            } else {
+                try? session.setCategory(.playAndRecord, mode: .default, options: [.allowBluetoothA2DP])
+            }
+            hasExternalRoute = session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
+                || (session.availableInputs ?? []).contains(where: { externalPorts.contains($0.portType) })
+        }
+        try session.setCategory(.playback, mode: .spokenAudio, policy: .default, options: [])
+        try session.setActive(true)
+        if !hasExternalRoute {
+            hasExternalRoute = session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
+        }
+        if hasExternalRoute {
+            do {
+                try session.setCategory(.playback, mode: .spokenAudio, policy: .longFormAudio, options: [])
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    session.activate(options: []) { activated, error in
+                        if activated && error == nil {
+                            continuation.resume()
+                        } else {
+                            continuation.resume(throwing: error ?? WalkError(message: "No audio output route is available on Watch."))
+                        }
                     }
                 }
+            } catch {
+                try session.setCategory(.playback, mode: .spokenAudio, policy: .default, options: [])
+                try session.setActive(true)
             }
-        } catch {
-            // Fall back to default watchOS route policy when no external Bluetooth device is active
-            // so the built-in speaker can still play where supported.
-            try session.setCategory(.playback, mode: .spokenAudio, policy: .default, options: [])
-            try session.setActive(true)
         }
         #endif
     }
@@ -788,7 +807,7 @@ struct Inbox: View {
             ])
             let chunk = try JSONDecoder().decode(WatchSpeechChunk.self, from: data)
             guard let bytes = chunk.bytes else {
-                try await Task.sleep(for: .seconds(1))
+                try await Task.sleep(for: .milliseconds(350))
                 continue
             }
             guard !bytes.isEmpty, audio.count + bytes.count <= 10_000_000,

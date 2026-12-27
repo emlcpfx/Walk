@@ -2,13 +2,17 @@ import AVFoundation
 import SwiftUI
 import Security
 import FoundationModels
+import UIKit
 
 enum PhoneAPI {
     static let bridgeAddressPreference = "windowsBridgeAddress"
     static let appIdentifier = Bundle.main.bundleIdentifier ?? "org.walkbridge.app"
-    private static let desktopSession = URLSession(
-        configuration: .ephemeral, delegate: NoBridgeRedirects(), delegateQueue: nil
-    )
+    private static let desktopSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 20
+        config.timeoutIntervalForResource = 45
+        return URLSession(configuration: config, delegate: NoBridgeRedirects(), delegateQueue: nil)
+    }()
 
     static var base: URL {
         if let pair = MacPairing.current, UserDefaults.standard.bool(forKey: "useMac") { return pair.url }
@@ -114,7 +118,7 @@ enum PhoneAPI {
             throw WalkError(message: "This answer is too long for Kokoro playback.")
         }
         let endpoint = bridge.appendingPathComponent("api/wrist/speech")
-        let audio = try await request(endpoint, body: ["text": text], timeout: 120)
+        let audio = try await request(endpoint, body: ["text": text], timeout: 40)
         guard !audio.isEmpty, audio.count <= 10_000_000 else {
             throw WalkError(message: "Invalid speech audio.")
         }
@@ -141,6 +145,29 @@ enum PhoneAPI {
         }
         return try await perform(url, body, timeout, password, desktopSession)
     }
+    private static func isTransientTransportError(_ error: Error, attempt: Int) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSURLErrorDomain {
+            switch nsError.code {
+            case NSURLErrorResourceUnavailable,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorCannotConnectToHost,
+                 NSURLErrorCannotFindHost,
+                 NSURLErrorNotConnectedToInternet,
+                 NSURLErrorDNSLookupFailed:
+                return true
+            case NSURLErrorTimedOut:
+                return attempt == 0
+            default:
+                return false
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            return [35, 53, 54, 57, 60].contains(nsError.code)
+        }
+        return false
+    }
+
     static func perform(_ url: URL, _ body: [String:String]?, _ timeout: TimeInterval,
                         _ password: String, _ session: URLSession) async throws -> Data {
         var r=URLRequest(url:url,cachePolicy:.reloadIgnoringLocalCacheData,timeoutInterval:timeout)
@@ -150,7 +177,35 @@ enum PhoneAPI {
             r.setValue("application/json",forHTTPHeaderField:"Content-Type")
             r.httpBody=try JSONEncoder().encode(body)
         }
-        let (data,response)=try await session.data(for:r)
+        let canRetry = body == nil || url.path == "/api/wrist/speech" || body?["request_id"] != nil
+        let maxAttempts = canRetry ? 3 : 1
+        let delays: [Duration] = [.milliseconds(250), .milliseconds(600)]
+        var data: Data?
+        var response: URLResponse?
+        for attempt in 0..<maxAttempts {
+            try Task.checkCancellation()
+            do {
+                let result = try await session.data(for: r)
+                data = result.0
+                response = result.1
+                break
+            } catch {
+                guard !Task.isCancelled else { throw error }
+                if attempt + 1 < maxAttempts && isTransientTransportError(error, attempt: attempt) {
+                    try await Task.sleep(for: delays[min(attempt, delays.count - 1)])
+                    continue
+                }
+                let nsError = error as NSError
+                if nsError.domain == NSURLErrorDomain,
+                   [NSURLErrorResourceUnavailable, NSURLErrorCannotConnectToHost, NSURLErrorCannotFindHost].contains(nsError.code) {
+                    throw WalkError(message: "Couldn’t reach your Walk bridge on Wi-Fi. Check that your Mac is awake.")
+                }
+                throw error
+            }
+        }
+        guard let data, let response else {
+            throw WalkError(message: "Couldn’t reach your Walk bridge on Wi-Fi. Check that your Mac is awake.")
+        }
         guard let http=response as? HTTPURLResponse,(200...299).contains(http.statusCode) else {
             if (response as? HTTPURLResponse)?.statusCode == 404 && url.path.hasPrefix("/api/desktop/") {
                 throw WalkError(message: "Desktop conversations unavailable. Update the bridge or refresh the list.")
@@ -175,45 +230,139 @@ private final class NoBridgeRedirects: NSObject, URLSessionTaskDelegate {
     }
 }
 
-private actor WatchSpeechRelay {
-    static let shared = WatchSpeechRelay()
-    private var token: UUID?
-    private var fetch: Task<Void, Never>?
-    private var result: Result<Data, Error>?
+@MainActor private final class WatchSpeechBackgroundGuard {
+    static let shared = WatchSpeechBackgroundGuard()
+    private var taskID: UIBackgroundTaskIdentifier = .invalid
+    private var idleTask: Task<Void, Never>?
 
-    func chunk(_ packet: [String: String]) throws -> Data {
-        guard let token = UUID(uuidString: packet["token"] ?? ""),
+    func hold() {
+        idleTask?.cancel()
+        idleTask = nil
+        if taskID == .invalid {
+            taskID = UIApplication.shared.beginBackgroundTask(withName: "Walk Watch Kokoro Speech") { [weak self] in
+                Task { @MainActor in self?.endNow() }
+            }
+        }
+        scheduleRelease()
+    }
+
+    func releaseSoon() {
+        guard taskID != .invalid else { return }
+        scheduleRelease()
+    }
+
+    private func scheduleRelease() {
+        idleTask?.cancel()
+        idleTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(30)) }
+            catch { return }
+            self?.endNow()
+        }
+    }
+
+    private func endNow() {
+        idleTask?.cancel()
+        idleTask = nil
+        guard taskID != .invalid else { return }
+        let current = taskID
+        taskID = .invalid
+        UIApplication.shared.endBackgroundTask(current)
+    }
+}
+
+actor WatchSpeechRelay {
+    static let shared = WatchSpeechRelay()
+    private var cache: [(id: String, data: Data)] = []
+    private var inFlight: [String: Task<Data, Error>] = [:]
+
+    func prewarm(_ id: String) async {
+        guard UUID(uuidString: id) != nil else { return }
+        guard cachedData(for: id) == nil, inFlight[id] == nil else { return }
+        _ = await ensureJob(for: id)
+    }
+
+    func chunk(_ packet: [String: String]) async throws -> Data {
+        guard UUID(uuidString: packet["token"] ?? "") != nil,
               let id = packet["id"], UUID(uuidString: id) != nil,
               let offset = Int(packet["offset"] ?? ""), offset >= 0 else {
             throw WalkError(message: "Invalid speech request.")
         }
-        if self.token != token {
-            guard offset == 0 else { throw WalkError(message: "Start playback again.") }
-            fetch?.cancel()
-            result = nil
-            self.token = token
-            let desktop = PhoneAPI.base
-            let voiceBridge = PhoneAPI.speechBridge(for: desktop)
-            fetch = Task {
-                do {
-                    let audio = try await Self.prepare(id, desktop: desktop, voiceBridge: voiceBridge)
-                    if self.token == token { result = .success(audio) }
-                } catch {
-                    if self.token == token { result = .failure(error) }
-                }
-            }
-        }
+        await WatchSpeechBackgroundGuard.shared.hold()
 
         let encoder = JSONEncoder()
-        guard let result else {
-            return try encoder.encode(WatchSpeechChunk(bytes: nil, next: 0))
+        let audio: Data
+        if let cached = cachedData(for: id) {
+            audio = cached
+        } else {
+            let job = await ensureJob(for: id)
+            let waited: Result<Data, Error>? = await withTaskGroup(of: Result<Data, Error>?.self) { group in
+                group.addTask {
+                    do { return .success(try await job.value) }
+                    catch { return .failure(error) }
+                }
+                group.addTask {
+                    do { try await Task.sleep(for: .milliseconds(3500)) }
+                    catch { return nil }
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                group.cancelAll()
+                return first
+            }
+            guard let waited else {
+                return try encoder.encode(WatchSpeechChunk(bytes: nil, next: 0))
+            }
+            audio = try waited.get()
         }
-        let audio = try result.get()
+
         guard offset < audio.count else { throw WalkError(message: "Invalid audio position.") }
-        let end = min(offset + 16_384, audio.count)
+        let end = min(offset + 49_152, audio.count)
+        let next = end == audio.count ? 0 : end
+        if next == 0 && inFlight.isEmpty {
+            await WatchSpeechBackgroundGuard.shared.releaseSoon()
+        }
         return try encoder.encode(WatchSpeechChunk(
-            bytes: audio.subdata(in: offset..<end), next: end == audio.count ? 0 : end
+            bytes: audio.subdata(in: offset..<end), next: next
         ))
+    }
+
+    private func cachedData(for id: String) -> Data? {
+        cache.first(where: { $0.id == id })?.data
+    }
+
+    private func storeCache(id: String, data: Data) {
+        cache.removeAll { $0.id == id }
+        cache.append((id: id, data: data))
+        if cache.count > 8 { cache.removeFirst(cache.count - 8) }
+    }
+
+    private func ensureJob(for id: String) async -> Task<Data, Error> {
+        if let existing = inFlight[id] { return existing }
+        await WatchSpeechBackgroundGuard.shared.hold()
+        let desktop = PhoneAPI.base
+        let voiceBridge = PhoneAPI.speechBridge(for: desktop)
+        let job = Task<Data, Error> {
+            do {
+                let audio = try await Self.prepare(id, desktop: desktop, voiceBridge: voiceBridge)
+                await self.finishJob(id: id, audio: audio)
+                return audio
+            } catch {
+                await self.finishJob(id: id, audio: nil)
+                throw error
+            }
+        }
+        inFlight[id] = job
+        return job
+    }
+
+    private func finishJob(id: String, audio: Data?) {
+        if let audio {
+            storeCache(id: id, data: audio)
+        }
+        inFlight.removeValue(forKey: id)
+        if inFlight.isEmpty {
+            Task { await WatchSpeechBackgroundGuard.shared.releaseSoon() }
+        }
     }
 
     private static func prepare(_ id: String, desktop: URL, voiceBridge: URL) async throws -> Data {

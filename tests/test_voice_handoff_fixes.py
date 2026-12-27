@@ -93,6 +93,20 @@ def test_wrist_speech_preserves_paragraphs_and_surfaces_503(isolated_config, mon
         assert res.headers["content-type"].startswith("audio/mpeg")
         assert captured == ["Heading.\nFirst paragraph.\nBullet item."]
 
+        # Repeated identical formatted text hits cache without re-running synthesize_mp3.
+        res_cached = c.post(
+            "/api/wrist/speech",
+            json={"text": "# Heading\n\nFirst paragraph.\n\n- Bullet item"},
+        )
+        assert res_cached.status_code == 200
+        assert res_cached.content == res.content
+        assert len(captured) == 1
+
+        # Distinct text still triggers a new synthesis call.
+        res_other = c.post("/api/wrist/speech", json={"text": "Second reply."})
+        assert res_other.status_code == 200
+        assert len(captured) == 2
+
         def fail_synth(_text):
             raise RuntimeError("kokoro offline")
 
