@@ -68,6 +68,8 @@ def test_kokoro_trim_and_join_removes_long_paragraph_gaps():
             cur = 0
     max_gap_ms = max_gap_samples / (sr / 1000.0)
     assert 200 <= max_gap_ms <= 280, f"Expected ~240ms gap, got {max_gap_ms:.1f}ms"
+    trailing_ms = (len(joined) - 1 - int(voiced[-1])) / (sr / 1000.0)
+    assert trailing_ms >= 800, f"Expected >=800ms trailing drain silence, got {trailing_ms:.1f}ms"
 
 
 def test_wrist_speech_preserves_paragraphs_and_surfaces_503(isolated_config, monkeypatch):

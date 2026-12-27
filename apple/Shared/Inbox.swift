@@ -530,6 +530,7 @@ struct Inbox: View {
 @MainActor @Observable final class AnswerSpeaker: NSObject, AVAudioPlayerDelegate {
     static let shared = AnswerSpeaker()
     private var load: Task<Void, Never>?
+    private var finishTask: Task<Void, Never>?
     private var player: AVAudioPlayer?
     private nonisolated(unsafe) var routeObserver: NSObjectProtocol?
     private var cache: [(id: String, data: Data)] = []
@@ -712,6 +713,8 @@ struct Inbox: View {
     }
 
     func pause() {
+        finishTask?.cancel()
+        finishTask = nil
         if load != nil {
             stop()
             return
@@ -742,6 +745,8 @@ struct Inbox: View {
     func stop() {
         load?.cancel()
         load = nil
+        finishTask?.cancel()
+        finishTask = nil
         isPlaying = false
         isPaused = false
         isAutomatic = false
@@ -799,13 +804,28 @@ struct Inbox: View {
             self.isPaused = false
             self.isAutomatic = false
             self.player = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            self.finishTask?.cancel()
             if flag, let finishedID {
-                self.lastFinishedID = finishedID
-                self.lastFinishedAutomatic = wasAuto
-                self.finishedSequence += 1
-            } else if !flag {
-                self.error = "Kokoro speech audio stopped before it finished."
+                #if os(watchOS)
+                let drainDelay: Duration = .milliseconds(250)
+                #else
+                let drainDelay: Duration = .milliseconds(50)
+                #endif
+                self.finishTask = Task { @MainActor in
+                    do { try await Task.sleep(for: drainDelay) }
+                    catch { return }
+                    guard !Task.isCancelled, self.player == nil, !self.isPlaying, !self.isPreparing else { return }
+                    self.finishTask = nil
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    self.lastFinishedID = finishedID
+                    self.lastFinishedAutomatic = wasAuto
+                    self.finishedSequence += 1
+                }
+            } else {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                if !flag {
+                    self.error = "Kokoro speech audio stopped before it finished."
+                }
             }
         }
     }
@@ -987,7 +1007,7 @@ struct Detail: View {
             Task { @MainActor in
                 do { try await Task.sleep(for: .milliseconds(250)) }
                 catch { return }
-                guard scenePhase == .active,
+                guard scenePhase != .background,
                       queue.path.last?.id == answer.id,
                       !sending, !typing, !systemDictation, !dictation.isListening,
                       draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -997,7 +1017,8 @@ struct Detail: View {
             }
         }
         .task(id: answer.id) { queue.playOpenedAnswer(answer) }
-        .task {
+        .task(id: answer.id) {
+            fullAnswer = nil
             do {
                 var offset = 0
                 var full = ""

@@ -28,7 +28,7 @@ def _trim_and_join_chunks(
     lead_pad = int(0.04 * sample_rate)
     trail_pad = int(0.06 * sample_rate)
     inter_pause = np.zeros(int(0.14 * sample_rate), dtype=np.float32)
-    final_pad = np.zeros(int(0.10 * sample_rate), dtype=np.float32)
+    final_pad = np.zeros(int(0.85 * sample_rate), dtype=np.float32)
 
     trimmed: list[np.ndarray] = []
     for chunk in chunks:

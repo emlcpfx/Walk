@@ -324,7 +324,8 @@ import WatchKit
     }
 
     private func playNextIfReady() {
-        guard active, advancing, !paused, !editing, !sending, !userPoppedToRoot, let next = ready.first else { return }
+        guard active, advancing, !paused, !editing, !sending, !userPoppedToRoot,
+              !speaker.isPlaying, !speaker.isPreparing, let next = ready.first else { return }
         advancing = false
         if path.last?.id == next.id {
             playOpenedAnswer(next)
