@@ -38,7 +38,9 @@ enum WatchVoiceCommand: Equatable {
         let words = transcript.lowercased().split { !$0.isLetter && !$0.isNumber }
         switch words {
         case ["next"]: self = .next
-        case ["stop"], ["ok", "stop"], ["okay", "stop"]: self = .stop
+        case ["stop"], ["ok", "stop"], ["okay", "stop"], ["o", "k", "stop"],
+             ["stop", "talking"], ["stop", "please"], ["pause"]:
+            self = .stop
         default:
             guard let message = ReplyCommand.strip(from: transcript), !message.isEmpty else { return nil }
             self = .send(message)

@@ -384,11 +384,38 @@ struct Inbox: View {
         .onChange(of: speaker.isPlaying || speaker.isPreparing || voice.isListening || quickSending) { _, busy in
             UIApplication.shared.isIdleTimerDisabled = isVisible && busy
         }
+        .onChange(of: speaker.isPlaying) { _, playing in
+            guard playing, isVisible, !isCoveredBySheet, scenePhase == .active,
+                  !voice.isListening, !quickSending,
+                  quickDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let target = currentCard, speaker.selectedID == target.id else { return }
+            Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(200)) }
+                catch { return }
+                guard isVisible, !isCoveredBySheet, scenePhase == .active,
+                      speaker.isPlaying, speaker.selectedID == target.id,
+                      !voice.isListening, !quickSending,
+                      quickDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                await voice.start(
+                    updating: $quickDraft,
+                    automatic: true,
+                    playingText: target.body,
+                    onBargeIn: { speaker.stop(deactivateSession: false) },
+                    onSend: { Task { await sendQuickReply(for: target) } },
+                    onCommand: { handleQuickCommand($0, for: target) }
+                )
+            }
+        }
         .onChange(of: speaker.finishedSequence) { _, _ in
             guard isVisible, !isCoveredBySheet, scenePhase == .active,
                   !WatchPresence.shared.isActiveOnWrist,
                   let target = currentCard,
                   speaker.lastFinishedID == target.id else { return }
+            if voice.isListening {
+                voice.playbackFinished(updating: $quickDraft)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                return
+            }
             Task { @MainActor in
                 do { try await Task.sleep(for: .milliseconds(250)) }
                 catch { return }
@@ -455,6 +482,7 @@ struct Inbox: View {
         case .stop:
             voice.stop()
             speaker.pause()
+            quickDraft = ""
             quickStatus = "Paused."
         }
     }
@@ -747,19 +775,21 @@ struct Inbox: View {
         }
     }
 
-    func pause() {
+    func pause(deactivateSession: Bool = true) {
         finishTask?.cancel()
         finishTask = nil
         pendingPlaybackID = nil
         if load != nil {
-            stop()
+            stop(deactivateSession: deactivateSession)
             return
         }
         guard let player, isPlaying else { return }
         player.pause()
         isPlaying = false
         isPaused = true
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     func resumeAsync() async {
@@ -778,7 +808,7 @@ struct Inbox: View {
         }
     }
 
-    func stop() {
+    func stop(deactivateSession: Bool = true) {
         load?.cancel()
         load = nil
         finishTask?.cancel()
@@ -790,13 +820,23 @@ struct Inbox: View {
         guard let player else { return }
         self.player = nil
         player.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if deactivateSession {
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     private func activateAudioSession() async throws {
         let session = AVAudioSession.sharedInstance()
         #if os(iOS)
-        try session.setCategory(.playback, mode: .spokenAudio)
+        if AVAudioApplication.shared.recordPermission == .granted {
+            try session.setCategory(.playAndRecord, mode: .default,
+                                    options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+            if #available(iOS 18.2, *), session.isEchoCancelledInputAvailable {
+                try? session.setPrefersEchoCancelledInput(true)
+            }
+        } else {
+            try session.setCategory(.playback, mode: .spokenAudio)
+        }
         try session.setActive(true)
         #else
         try session.setCategory(.playback, mode: .default, policy: .default)
@@ -848,7 +888,9 @@ struct Inbox: View {
                     catch { return }
                     guard !Task.isCancelled, self.player == nil, !self.isPlaying, !self.isPreparing else { return }
                     self.finishTask = nil
+                    #if os(watchOS)
                     try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    #endif
                     self.lastFinishedID = finishedID
                     self.lastFinishedAutomatic = wasAuto
                     self.finishedSequence += 1

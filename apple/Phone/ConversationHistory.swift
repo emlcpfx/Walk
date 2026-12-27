@@ -111,7 +111,7 @@ struct ConversationHistory: View {
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
                     stateBanner
-                    PhoneVoiceInput(title: "Dictate reply", text: $draft, onStart: speaker.pause,
+                    PhoneVoiceInput(title: "Dictate reply", text: $draft, onStart: { speaker.pause(deactivateSession: false) },
                                     onSend: { Task { await send() } }, onCommand: handleVoiceCommand, capture: voice)
                         .disabled(pending != nil || !loaded)
                     if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -186,10 +186,37 @@ struct ConversationHistory: View {
         .onChange(of: speaker.isPlaying || speaker.isPreparing || voice.isListening || pending != nil || submitting) { _, busy in
             UIApplication.shared.isIdleTimerDisabled = isVisible && busy
         }
+        .onChange(of: speaker.isPlaying) { _, playing in
+            guard playing, isVisible, scenePhase == .active,
+                  !voice.isListening, pending == nil, !submitting,
+                  draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  let activeID = speaker.selectedID,
+                  let activeMsg = rows.first(where: { $0.id == activeID }) else { return }
+            Task { @MainActor in
+                do { try await Task.sleep(for: .milliseconds(200)) }
+                catch { return }
+                guard isVisible, scenePhase == .active, speaker.isPlaying, speaker.selectedID == activeID,
+                      !voice.isListening, pending == nil, !submitting,
+                      draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+                await voice.start(
+                    updating: $draft,
+                    automatic: true,
+                    playingText: activeMsg.markdown_text,
+                    onBargeIn: { speaker.stop(deactivateSession: false) },
+                    onSend: { Task { await send() } },
+                    onCommand: handleVoiceCommand
+                )
+            }
+        }
         .onChange(of: speaker.finishedSequence) { _, _ in
             guard isVisible, scenePhase == .active, !WatchPresence.shared.isActiveOnWrist,
                   let finishedID = speaker.lastFinishedID,
                   rows.contains(where: { $0.id == finishedID }) else { return }
+            if voice.isListening {
+                voice.playbackFinished(updating: $draft)
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                return
+            }
             Task { @MainActor in
                 do { try await Task.sleep(for: .milliseconds(250)) }
                 catch { return }
@@ -209,8 +236,23 @@ struct ConversationHistory: View {
 
     @ViewBuilder
     private var stateBanner: some View {
-        if voice.isListening {
-            Label(voice.isRecording ? "Listening — say “send reply” to send" : "Starting microphone…",
+        if speaker.isPlaying && voice.isListening,
+           let activeID = speaker.selectedID,
+           let activeMsg = rows.first(where: { $0.id == activeID }) {
+            HStack(spacing: 8) {
+                Image(systemName: "waveform")
+                    .foregroundStyle(.green)
+                Text("Playing · Speak to cut in, or say “stop”")
+                    .font(.footnote.weight(.semibold))
+                Spacer()
+                Button(speaker.buttonTitle(for: activeID), systemImage: speaker.buttonIcon(for: activeID)) {
+                    voice.stop()
+                    speaker.toggle(activeID, text: activeMsg.markdown_text, desktop: desktop)
+                }
+                .labelStyle(.iconOnly)
+            }
+        } else if voice.isListening {
+            Label(voice.isRecording ? "Listening — say “send reply” or “stop”" : "Starting microphone…",
                   systemImage: "waveform")
                 .font(.footnote.weight(.semibold))
                 .foregroundStyle(.green)
@@ -219,6 +261,10 @@ struct ConversationHistory: View {
                 ProgressView().controlSize(.small)
                 Text("Sending reply…").font(.footnote.weight(.semibold))
             }
+        } else if status == "Paused." && pending == nil {
+            Label("Paused", systemImage: "pause.circle")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
         } else if isBlocked || !status.isEmpty && pending == nil {
             Label(status, systemImage: "exclamationmark.triangle.fill")
                 .font(.footnote)
@@ -443,6 +489,9 @@ struct ConversationHistory: View {
         case .stop:
             voice.stop()
             speaker.pause()
+            draft = ""
+            isBlocked = false
+            status = "Paused."
         }
     }
 }

@@ -20,6 +20,8 @@ import UIKit
     func start(
         updating text: Binding<String>,
         automatic: Bool = false,
+        playingText: String? = nil,
+        onBargeIn: (() -> Void)? = nil,
         onSend: (() -> Void)?,
         onCommand: ((WatchVoiceCommand) -> Void)? = nil
     ) async {
@@ -27,6 +29,8 @@ import UIKit
         let id = UUID()
         session = id
         error = nil
+        var bargedIn = playingText == nil
+        let normalizedPlaying = Self.normalizeWords(playingText ?? "")
         do {
             guard await PhoneDictation.requestPermission() else {
                 throw WalkError(message: "Allow Speech Recognition for Walk in Settings.")
@@ -39,11 +43,14 @@ import UIKit
             let recognizer = try PhoneDictation.makeRecognizer()
             let request = PhoneDictation.makeRequest(allowsSendCommand: onSend != nil || onCommand != nil)
             if onCommand != nil {
-                request.contextualStrings += ["next", "stop", "OK stop"]
+                request.contextualStrings += ["next", "stop", "OK stop", "okay stop", "pause"]
             }
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playAndRecord, mode: .default,
                                   options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
+            if #available(iOS 18.2, *), audio.isEchoCancelledInputAvailable {
+                try? audio.setPrefersEchoCancelledInput(true)
+            }
             try audio.setActive(true)
             let engine = AVAudioEngine()
             let input = engine.inputNode
@@ -67,6 +74,10 @@ import UIKit
                                 self.commandConfirmation?.cancel()
                                 self.commandConfirmation = nil
                                 self.pendingCommand = nil
+                                if !bargedIn {
+                                    bargedIn = true
+                                    onBargeIn?()
+                                }
                                 text.wrappedValue = message
                                 self.stop()
                                 if let onCommand {
@@ -74,6 +85,15 @@ import UIKit
                                 } else {
                                     onSend?()
                                 }
+                                return
+                            }
+                            if case .stop = command, let onCommand {
+                                self.commandConfirmation?.cancel()
+                                self.commandConfirmation = nil
+                                self.pendingCommand = nil
+                                text.wrappedValue = ""
+                                self.stop()
+                                onCommand(.stop)
                                 return
                             }
                             if let onCommand {
@@ -86,7 +106,15 @@ import UIKit
                             self.commandConfirmation = nil
                             self.pendingCommand = nil
                         }
-                        text.wrappedValue = recognized
+                        if !bargedIn {
+                            if Self.shouldTriggerBargeIn(recognized: recognized, playingWords: normalizedPlaying) {
+                                bargedIn = true
+                                onBargeIn?()
+                                text.wrappedValue = recognized
+                            }
+                        } else {
+                            text.wrappedValue = recognized
+                        }
                     }
                     if finished {
                         if let onCommand, let command = WatchVoiceCommand(transcript: text.wrappedValue) {
@@ -107,26 +135,62 @@ import UIKit
                 }
             }
             try engine.start()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            if playingText == nil {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            }
             expiry = Task {
                 do { try await Task.sleep(for: .seconds(55)) }
                 catch { return }
                 if session == id { stop() }
             }
-            if automatic {
-                quietExpiry = Task {
-                    do { try await Task.sleep(for: .seconds(20)) }
-                    catch { return }
-                    if session == id && text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        stop()
-                    }
-                }
+            if automatic && playingText == nil {
+                armQuietTimeout(sessionID: id, text: text)
             }
         } catch {
             guard session == id else { return }
             self.error = error.localizedDescription
             stop()
         }
+    }
+
+    func playbackFinished(updating text: Binding<String>) {
+        guard let id = session, quietExpiry == nil else { return }
+        armQuietTimeout(sessionID: id, text: text)
+    }
+
+    private func armQuietTimeout(sessionID id: UUID, text: Binding<String>) {
+        quietExpiry?.cancel()
+        quietExpiry = Task {
+            do { try await Task.sleep(for: .seconds(20)) }
+            catch { return }
+            if session == id && text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                stop()
+            }
+        }
+    }
+
+    private static func normalizeWords(_ raw: String) -> [String] {
+        raw.lowercased()
+            .split { !$0.isLetter && !$0.isNumber }
+            .map(String.init)
+    }
+
+    private static func shouldTriggerBargeIn(recognized: String, playingWords: [String]) -> Bool {
+        let heard = normalizeWords(recognized)
+        guard !heard.isEmpty else { return false }
+        if WatchVoiceCommand(transcript: recognized) != nil { return true }
+        guard heard.count >= 2 || recognized.count >= 6 else { return false }
+        if playingWords.isEmpty { return true }
+        // Ignore words that match a contiguous slice of the currently spoken Kokoro text (speaker bleed).
+        let playingJoined = " " + playingWords.joined(separator: " ") + " "
+        let heardJoined = " " + heard.joined(separator: " ") + " "
+        if playingJoined.contains(heardJoined) { return false }
+        // Also ignore if every heard word appears in the playing text and fewer than 3 words were heard.
+        if heard.count < 3 {
+            let playingSet = Set(playingWords)
+            if heard.allSatisfy({ playingSet.contains($0) }) { return false }
+        }
+        return true
     }
 
     private func confirmStandalone(
@@ -139,7 +203,7 @@ import UIKit
         pendingCommand = command
         let id = session
         commandConfirmation = Task {
-            do { try await Task.sleep(for: .milliseconds(850)) }
+            do { try await Task.sleep(for: .milliseconds(450)) }
             catch { return }
             guard session == id else { return }
             text.wrappedValue = ""

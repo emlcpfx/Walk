@@ -192,7 +192,7 @@ struct LocalWalkView: View {
                 .safeAreaInset(edge: .bottom) {
                     VStack(alignment: .leading, spacing: 8) {
                         stateBanner
-                        PhoneVoiceInput(title: "Ask Walk", text: $draft, onStart: speaker.pause,
+                        PhoneVoiceInput(title: "Ask Walk", text: $draft, onStart: { speaker.pause(deactivateSession: false) },
                                         onSend: { Task { await send() } }, capture: voice)
                             .disabled(walk.responding)
                         if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
