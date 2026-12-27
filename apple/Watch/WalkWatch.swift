@@ -43,7 +43,7 @@ import WatchConnectivity
                     Detail(answer: answer, queue: queue)
                 }
             }
-            .onChange(of: phase, initial: true) { _, value in queue.setActive(value != .background) }
+            .onChange(of: phase, initial: true) { _, value in queue.setActive(value == .active) }
             .task(id: phase) {
                 guard phase == .active else { return }
                 await queue.checkNotificationPermission()

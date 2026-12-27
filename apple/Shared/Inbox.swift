@@ -36,7 +36,7 @@ struct WalkError: LocalizedError {
 
     func noteActivity(active: Bool = true) {
         if active {
-            activeUntil = ContinuousClock.now + .seconds(12)
+            activeUntil = ContinuousClock.now + .seconds(5)
             onWristBecameActive?()
         } else {
             activeUntil = nil
@@ -544,6 +544,7 @@ struct Inbox: View {
     private(set) var finishedSequence = 0
     private(set) var lastFinishedID: String?
     private(set) var lastFinishedAutomatic = false
+    private(set) var pendingPlaybackID: String?
     private(set) var error: String?
 
     override init() {
@@ -637,6 +638,23 @@ struct Inbox: View {
         }
         play(answerID, automatic: false)
     }
+
+    func resumePendingIfActive() {
+        guard let id = pendingPlaybackID,
+              WKApplication.shared().applicationState == .active,
+              !isPlaying, !isPreparing else { return }
+        pendingPlaybackID = nil
+        play(id, automatic: true)
+    }
+
+    private func hasExternalAudioRoute() -> Bool {
+        let session = AVAudioSession.sharedInstance()
+        let externalPorts: Set<AVAudioSession.Port> = [
+            .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .headphones, .headsetMic, .airPlay
+        ]
+        return session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
+            || (session.availableInputs ?? []).contains(where: { externalPorts.contains($0.portType) })
+    }
     #endif
 
     private func cachedData(for id: String) -> Data? {
@@ -677,6 +695,13 @@ struct Inbox: View {
                 }
                 #endif
                 load = nil
+                #if os(watchOS)
+                if automatic && WKApplication.shared().applicationState != .active && !hasExternalAudioRoute() {
+                    pendingPlaybackID = id
+                    WKInterfaceDevice.current().play(.notification)
+                    return
+                }
+                #endif
                 try await activateAudioSession()
                 try Task.checkCancellation()
                 let player: AVAudioPlayer
@@ -715,6 +740,7 @@ struct Inbox: View {
     func pause() {
         finishTask?.cancel()
         finishTask = nil
+        pendingPlaybackID = nil
         if load != nil {
             stop()
             return
@@ -747,6 +773,7 @@ struct Inbox: View {
         load = nil
         finishTask?.cancel()
         finishTask = nil
+        pendingPlaybackID = nil
         isPlaying = false
         isPaused = false
         isAutomatic = false
@@ -762,14 +789,9 @@ struct Inbox: View {
         try session.setCategory(.playback, mode: .spokenAudio)
         try session.setActive(true)
         #else
-        let externalPorts: Set<AVAudioSession.Port> = [
-            .bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .headphones, .headsetMic, .airPlay
-        ]
         try session.setCategory(.playback, mode: .default, policy: .default)
         try session.setActive(true)
-        let hasExternalRoute = session.currentRoute.outputs.contains(where: { externalPorts.contains($0.portType) })
-            || (session.availableInputs ?? []).contains(where: { externalPorts.contains($0.portType) })
-        if hasExternalRoute {
+        if hasExternalAudioRoute() {
             do {
                 try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in

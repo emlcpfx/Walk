@@ -12,11 +12,16 @@ from .server import create_app
 
 
 def _warmup_kokoro(app) -> None:
+    tts = app.state.router.tts
+    original_timeout = tts.worker_timeout_sec
     try:
-        app.state.router.tts.warmup()
-        app.state.router.tts.synthesize_mp3("Ready.")
+        tts.worker_timeout_sec = max(original_timeout, 60.0)
+        tts.warmup()
+        tts.synthesize_mp3("Ready.")
     except Exception:
         logging.getLogger(__name__).warning("Kokoro warmup skipped", exc_info=True)
+    finally:
+        tts.worker_timeout_sec = original_timeout
 
 
 def main():

@@ -68,6 +68,7 @@ import WatchKit
         active = value
         Link.shared.reportPresence(active: value)
         if active {
+            speaker.resumePendingIfActive()
             if !userPoppedToRoot && path.isEmpty && !saved.ready.isEmpty {
                 advancing = true
             }
