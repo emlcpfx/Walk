@@ -322,9 +322,9 @@ class Desktop:
                     raise HTTPException(400, "Start your message with a word.")
                 dispatched = True
                 if key:
-                    run_cli([*cli, "send-message", "--as-user", key, prompt], cwd or None)
+                    run_cli([*cli, "send-message", "--as-user", "--", key, prompt], cwd or None)
                 else:
-                    data = run_cli([*cli, "new-conversation", "--title=Walk: " + prompt[:48], prompt], cwd)
+                    data = run_cli([*cli, "new-conversation", "--title=Walk: " + prompt[:48], "--", prompt], cwd)
                     key = data.get("conversation_id") or data.get("conversationId") or data.get("id")
                     if not valid_id(key):
                         raise HTTPException(502, "Check Antigravity for the new conversation before retrying.")

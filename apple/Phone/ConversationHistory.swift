@@ -76,6 +76,9 @@ struct ConversationHistory: View {
     private var speaker = AnswerSpeaker.shared
     @State private var voice = PhoneVoiceCapture()
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("pocketWalkMode") private var pocketWalkMode = false
+    @AppStorage("walkPlaybackMode") private var playbackMode = "full"
+    private var canRunVoiceLoop: Bool { scenePhase == .active || pocketWalkMode }
     @AccessibilityFocusState private var focusedStatus: Bool
 
     var body: some View {
@@ -144,8 +147,8 @@ struct ConversationHistory: View {
                 lastDraftForRequest = trimmed
             }
         }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
+        .task(id: canRunVoiceLoop) {
+            guard canRunVoiceLoop else { return }
             SiriConversation.remember(session, on: desktop)
             await refresh(syncDesktop: !loaded && provider != nil && thread != nil)
             while !Task.isCancelled {
@@ -173,21 +176,44 @@ struct ConversationHistory: View {
             if !loaded, let current = speaker.selectedID, current != replyTo?.id {
                 speaker.stop()
             }
+            speaker.onRemoteToggleMic = {
+                if voice.isListening {
+                    voice.stop()
+                } else {
+                    speaker.pause(deactivateSession: false)
+                    Task {
+                        await voice.start(
+                            updating: $draft,
+                            automatic: false,
+                            onSend: { Task { await send() } },
+                            onCommand: handleVoiceCommand
+                        )
+                    }
+                }
+            }
+            speaker.onRemoteNext = { handleVoiceCommand(.next) }
         }
         .onDisappear {
             isVisible = false
             voice.stop()
             speaker.stop()
+            speaker.onRemoteToggleMic = nil
+            speaker.onRemoteNext = nil
             UIApplication.shared.isIdleTimerDisabled = false
         }
         .onChange(of: voice.isListening) { _, listening in
             if !listening { playNextQueuedIfIdle() }
         }
         .onChange(of: speaker.isPlaying || speaker.isPreparing || voice.isListening || pending != nil || submitting) { _, busy in
-            UIApplication.shared.isIdleTimerDisabled = isVisible && busy
+            UIApplication.shared.isIdleTimerDisabled = isVisible && busy && !pocketWalkMode
+        }
+        .onChange(of: executionState) { oldValue, newValue in
+            if newValue == "waiting_for_approval" && oldValue != newValue {
+                WalkEarcon.shared.play(.attention)
+            }
         }
         .onChange(of: speaker.isPlaying) { _, playing in
-            guard playing, isVisible, scenePhase == .active,
+            guard playing, isVisible, canRunVoiceLoop,
                   !voice.isListening, pending == nil, !submitting,
                   draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let activeID = speaker.selectedID,
@@ -197,25 +223,26 @@ struct ConversationHistory: View {
                     updating: $draft,
                     automatic: true,
                     playingText: activeMsg.markdown_text,
-                    onBargeIn: { speaker.stop(deactivateSession: false) },
+                    onBargeIn: { speaker.pause(deactivateSession: false) },
+                    onBargeInFalseAlarm: { Task { await speaker.resumeAsync() } },
                     onSend: { Task { await send() } },
                     onCommand: handleVoiceCommand
                 )
             }
         }
         .onChange(of: speaker.finishedSequence) { _, _ in
-            guard isVisible, scenePhase == .active, !WatchPresence.shared.isActiveOnWrist,
+            guard isVisible, canRunVoiceLoop, !WatchPresence.shared.isActiveOnWrist,
                   let finishedID = speaker.lastFinishedID,
                   rows.contains(where: { $0.id == finishedID }) else { return }
             if voice.isListening {
                 voice.playbackFinished(updating: $draft)
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                WalkEarcon.shared.play(.micReady)
                 return
             }
             Task { @MainActor in
-                do { try await Task.sleep(for: .milliseconds(250)) }
+                do { try await Task.sleep(for: .milliseconds(150)) }
                 catch { return }
-                guard isVisible, scenePhase == .active, !WatchPresence.shared.isActiveOnWrist,
+                guard isVisible, canRunVoiceLoop, !WatchPresence.shared.isActiveOnWrist,
                       !speaker.isPlaying, !speaker.isPreparing,
                       !voice.isListening, pending == nil, !submitting,
                       draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
@@ -293,12 +320,21 @@ struct ConversationHistory: View {
                 Text(speaker.isPlaying ? "Playing Kokoro reply" : "Kokoro reply paused")
                     .font(.footnote.weight(.medium))
                 Spacer()
+                Button("-10s", systemImage: "gobackward.10") {
+                    speaker.skipBackward(10)
+                }
+                .labelStyle(.iconOnly)
+                Button(speaker.rateLabel) {
+                    speaker.cycleRate()
+                }
+                .font(.caption.monospacedDigit())
+                .buttonStyle(.bordered)
                 Button(speaker.buttonTitle(for: activeID), systemImage: speaker.buttonIcon(for: activeID)) {
-                    speaker.toggle(activeID, text: activeMsg.markdown_text, desktop: desktop)
+                    speaker.toggle(activeID, text: activeMsg.markdown_text, desktop: desktop, title: title)
                 }
                 .labelStyle(.iconOnly)
                 Button("Replay", systemImage: "arrow.counterclockwise") {
-                    speaker.replay(activeID, text: activeMsg.markdown_text, desktop: desktop)
+                    speaker.replay(activeID, text: activeMsg.markdown_text, desktop: desktop, title: title)
                 }
                 .labelStyle(.iconOnly)
             }
@@ -443,7 +479,7 @@ struct ConversationHistory: View {
             } else if !older {
                 let newAssistant = assistantMessages.filter { !seenAssistantIDs.contains($0.id) }
                 seenAssistantIDs.formUnion(assistantMessages.map(\.id))
-                if !newAssistant.isEmpty && isVisible && scenePhase == .active && !WatchPresence.shared.isActiveOnWrist {
+                if !newAssistant.isEmpty && isVisible && canRunVoiceLoop && !WatchPresence.shared.isActiveOnWrist {
                     for msg in newAssistant where !queuedAutoplay.contains(where: { $0.id == msg.id }) {
                         queuedAutoplay.append(msg)
                     }
@@ -461,14 +497,16 @@ struct ConversationHistory: View {
     }
 
     private func playNextQueuedIfIdle() {
-        guard isVisible, scenePhase == .active, !WatchPresence.shared.isActiveOnWrist,
+        guard isVisible, canRunVoiceLoop, !WatchPresence.shared.isActiveOnWrist,
               !speaker.isPreparing, !speaker.isPlaying, !voice.isListening, pending == nil,
               !queuedAutoplay.isEmpty else { return }
         let next = queuedAutoplay.removeFirst()
-        speaker.play(next.id, text: next.markdown_text, desktop: desktop, automatic: true)
+        speaker.play(next.id, text: next.markdown_text, desktop: desktop, automatic: true, title: title)
     }
 
     @MainActor private func handleVoiceCommand(_ command: WatchVoiceCommand) {
+        let activeMsg = speaker.selectedID.flatMap { id in rows.first(where: { $0.id == id }) }
+            ?? rows.last(where: { $0.role == "assistant" })
         switch command {
         case .send(let message):
             draft = message
@@ -477,7 +515,7 @@ struct ConversationHistory: View {
             draft = ""
             if let next = queuedAutoplay.first {
                 queuedAutoplay.removeFirst()
-                speaker.play(next.id, text: next.markdown_text, desktop: desktop, automatic: true)
+                speaker.play(next.id, text: next.markdown_text, desktop: desktop, automatic: true, title: title)
             } else {
                 status = "No more queued replies in this conversation."
             }
@@ -487,6 +525,47 @@ struct ConversationHistory: View {
             draft = ""
             isBlocked = false
             status = "Paused."
+        case .resume:
+            draft = ""
+            status = ""
+            Task { await speaker.resumeAsync() }
+        case .repeatBack:
+            draft = ""
+            speaker.skipBackward(10)
+        case .faster:
+            draft = ""
+            speaker.adjustRate(by: 0.25)
+            status = "Speed \(speaker.rateLabel)"
+        case .slower:
+            draft = ""
+            speaker.adjustRate(by: -0.25)
+            status = "Speed \(speaker.rateLabel)"
+        case .readCode:
+            draft = ""
+            if let msg = activeMsg {
+                speaker.play(msg.id, text: msg.markdown_text, desktop: desktop, automatic: false, title: title, modeOverride: "full", readCode: true)
+            }
+        case .fullAnswer:
+            draft = ""
+            playbackMode = "full"
+            if let msg = activeMsg {
+                speaker.play(msg.id, text: msg.markdown_text, desktop: desktop, automatic: false, title: title, modeOverride: "full")
+            }
+        case .briefAnswer:
+            draft = ""
+            playbackMode = "brief"
+            if let msg = activeMsg {
+                speaker.play(msg.id, text: msg.markdown_text, desktop: desktop, automatic: false, title: title, modeOverride: "brief")
+            }
+        case .clearDraft:
+            draft = ""
+            status = "Cleared."
+        case .abort:
+            draft = ""
+            Task {
+                try? await PhoneAPI.interruptSession(session, on: desktop)
+                status = "Interrupt sent."
+            }
         }
     }
 }

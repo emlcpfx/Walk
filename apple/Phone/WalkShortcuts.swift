@@ -52,6 +52,23 @@ enum SiriWalk {
                       "text": message, "request_id": UUID().uuidString]
         _ = try await PhoneAPI.request(chat.base.appendingPathComponent("api/wrist"), body: packet)
         UserDefaults.standard.set(chat.answer.id, forKey: chat.pendingKey)
+        // Poll briefly so quick replies return inline in a single Siri turn.
+        let historyURL = chat.base.appendingPathComponent("api/mobile/history").appendingPathComponent(chat.id)
+        for _ in 0..<12 {
+            try? await Task.sleep(for: .seconds(1))
+            guard let data = try? await PhoneAPI.request(historyURL, timeout: 8),
+                  let history = try? JSONDecoder().decode(ConversationHistory.History.self, from: data) else {
+                continue
+            }
+            if let failed = history.failed_error, !failed.isEmpty {
+                return failed
+            }
+            if let latest = history.messages.filter({ $0.role == "assistant" }).max(by: { $0.seq < $1.seq }),
+               latest.id != chat.answer.id {
+                UserDefaults.standard.removeObject(forKey: chat.pendingKey)
+                return latest.markdown_text
+            }
+        }
         return "Walk accepted your message. Ask me to read your Walk answer in a moment."
     }
 
@@ -122,7 +139,22 @@ struct ShowWalkConversationsIntent: AppIntent {
     }
 }
 
+struct StartWalkVoiceModeIntent: AppIntent {
+    static var title: LocalizedStringResource = "Start Walk Voice Mode"
+    static var openAppWhenRun = true
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
+
+    func perform() async throws -> some IntentResult {
+        UserDefaults.standard.set(true, forKey: "pocketWalkMode")
+        let route: WalkRoute = SiriConversation.rememberedSession(on: PhoneAPI.base) == nil ? .walk : .recent
+        route.open()
+        return .result()
+    }
+}
+
 struct WalkShortcuts: AppShortcutsProvider {
+    static var shortcutTileColor: ShortcutTileColor { .navy }
+
     static var appShortcuts: [AppShortcut] {
         AppShortcut(intent: AskWalkIntent(), phrases: [
             "Ask \(.applicationName)", "Send a message with \(.applicationName)"
@@ -134,10 +166,13 @@ struct WalkShortcuts: AppShortcutsProvider {
             "Ask \(.applicationName) on my iPhone"
         ], shortTitle: "Ask Walk on iPhone", systemImageName: "iphone")
         AppShortcut(intent: OpenWalkConversationIntent(), phrases: [
-            "Open my \(.applicationName) conversation"
+            "Open my \(.applicationName) conversation", "Continue \(.applicationName)"
         ], shortTitle: "Open Walk Conversation", systemImageName: "waveform")
         AppShortcut(intent: ShowWalkConversationsIntent(), phrases: [
             "Show \(.applicationName) conversations"
         ], shortTitle: "Show Walk Conversations", systemImageName: "bubble.left.and.bubble.right")
+        AppShortcut(intent: StartWalkVoiceModeIntent(), phrases: [
+            "Start \(.applicationName) voice mode", "Talk to \(.applicationName)"
+        ], shortTitle: "Start Voice Mode", systemImageName: "headphones")
     }
 }

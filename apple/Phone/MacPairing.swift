@@ -1,42 +1,95 @@
+import CryptoKit
 import Foundation
 import Security
 
-struct MacPairing: Codable {
+struct MacPairing: Codable, Identifiable {
     let url: URL
     let certificate: Data
     let password: String
 
-    static let current: MacPairing? = {
-        let query: [String: Any] = [
+    var id: String { url.absoluteString + "#" + fingerprint }
+
+    var fingerprint: String {
+        let digest = SHA256.hash(data: certificate)
+        return digest.prefix(8).map { String(format: "%02X", $0) }.joined(separator: ":")
+    }
+
+    private static let lock = NSLock()
+    private static var cached: MacPairing?
+    private static var loadedFromKeychain = false
+
+    private static var keychainQuery: [String: Any] {
+        [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: PhoneAPI.appIdentifier + ".mac",
             kSecAttrAccount as String: "walk"
         ]
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("WalkPair.json")
-        let decoder = JSONDecoder()
-        if let data = try? Data(contentsOf: file) {
-            defer { try? FileManager.default.removeItem(at: file) }
-            if let pair = try? decoder.decode(Self.self, from: data),
-               pair.url.scheme == "https", pair.url.host?.hasSuffix(".local") == true,
-               !pair.password.isEmpty, !pair.certificate.isEmpty {
-                var item = query
-                item[kSecValueData as String] = data
-                item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-                let status = SecItemAdd(item as CFDictionary, nil)
-                if status == errSecSuccess || (status == errSecDuplicateItem &&
-                    SecItemUpdate(query as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess) {
-                    UserDefaults.standard.set(true, forKey: "useMac")
-                    return pair
-                }
+    }
+
+    static var current: MacPairing? {
+        lock.lock()
+        defer { lock.unlock() }
+        if loadedFromKeychain { return cached }
+        loadedFromKeychain = true
+        cached = loadFromKeychain()
+        // On first launch with no existing pairing, auto-import WalkPair.json so initial USB pairing works seamlessly.
+        if cached == nil, let pending = consumePendingFile() {
+            if saveToKeychain(pending) {
+                UserDefaults.standard.set(true, forKey: "useMac")
+                cached = pending
             }
         }
-        var read = query
+        return cached
+    }
+
+    /// Reads and removes any newly staged `tmp/WalkPair.json` so foreground confirmation can prompt before overwriting.
+    static func consumePendingImport() -> MacPairing? {
+        guard let pending = consumePendingFile() else { return nil }
+        if current == nil {
+            if acceptPendingImport(pending) { return nil }
+        }
+        return pending
+    }
+
+    @discardableResult
+    static func acceptPendingImport(_ pair: MacPairing) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard saveToKeychain(pair) else { return false }
+        UserDefaults.standard.set(true, forKey: "useMac")
+        cached = pair
+        loadedFromKeychain = true
+        return true
+    }
+
+    private static func consumePendingFile() -> MacPairing? {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("WalkPair.json")
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        defer { try? FileManager.default.removeItem(at: file) }
+        guard let pair = try? JSONDecoder().decode(Self.self, from: data),
+              pair.url.scheme == "https", pair.url.host?.hasSuffix(".local") == true,
+              !pair.password.isEmpty, !pair.certificate.isEmpty else { return nil }
+        return pair
+    }
+
+    private static func loadFromKeychain() -> MacPairing? {
+        var read = keychainQuery
         read[kSecReturnData as String] = true
         var result: CFTypeRef?
         guard SecItemCopyMatching(read as CFDictionary, &result) == errSecSuccess,
               let data = result as? Data else { return nil }
-        return try? decoder.decode(Self.self, from: data)
-    }()
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    private static func saveToKeychain(_ pair: MacPairing) -> Bool {
+        guard let data = try? JSONEncoder().encode(pair) else { return false }
+        var item = keychainQuery
+        item[kSecValueData as String] = data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        let status = SecItemAdd(item as CFDictionary, nil)
+        return status == errSecSuccess || (status == errSecDuplicateItem &&
+            SecItemUpdate(keychainQuery as CFDictionary, [kSecValueData as String: data] as CFDictionary) == errSecSuccess)
+    }
 
     static let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral

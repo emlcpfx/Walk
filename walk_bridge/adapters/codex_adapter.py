@@ -87,6 +87,8 @@ class CodexAdapter(AgentAdapter):
             last_msg_path = Path(tmpdir) / "last_message.txt"
 
             if session.external_session_id:
+                if session.external_session_id.startswith("-"):
+                    raise RuntimeError("Invalid Codex session ID.")
                 # Native session resume: continues the exact same Codex session!
                 cmd = [
                     cli,
@@ -95,6 +97,7 @@ class CodexAdapter(AgentAdapter):
                     *common_opts,
                     "-o",
                     str(last_msg_path),
+                    "--",
                     session.external_session_id,
                     prompt,
                 ]
@@ -107,6 +110,7 @@ class CodexAdapter(AgentAdapter):
                     *common_opts,
                     "--output-last-message",
                     str(last_msg_path),
+                    "--",
                     prompt,
                 ]
 
@@ -137,7 +141,7 @@ class CodexAdapter(AgentAdapter):
             full_text = file_msg or json_msg
 
             if not full_text:
-                err_tail = (stderr or stdout)[-300:]
+                err_tail = re.sub(r"(?i)(bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)", "[REDACTED]", (stderr or stdout)[-300:])
                 raise RuntimeError(f"Codex returned no message ({proc.returncode}): {err_tail}")
 
             return AdapterResponse(

@@ -7,6 +7,7 @@ import base64
 import dataclasses
 import hashlib
 import logging
+import os
 import secrets
 import subprocess
 import hmac
@@ -18,7 +19,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -39,27 +40,27 @@ from .router import WalkRouter
 
 
 class TextTurnRequest(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=16000)
     speak: bool = True
-    session_id: Optional[str] = None
-    request_id: Optional[str] = None
+    session_id: Optional[str] = Field(default=None, max_length=128)
+    request_id: Optional[str] = Field(default=None, max_length=128)
 
 
 class NewSessionRequest(BaseModel):
     backend: BackendName = "claude"
-    cwd: str = ""
-    title: str = ""
+    cwd: str = Field(default="", max_length=512)
+    title: str = Field(default="", max_length=256)
 
 
 class SelectSessionRequest(BaseModel):
-    session_id: str
+    session_id: str = Field(min_length=1, max_length=128)
 
 
 class AttachDiscoveredRequest(BaseModel):
     backend: BackendName
-    external_session_id: str
-    title: str
-    cwd: str = ""
+    external_session_id: str = Field(min_length=1, max_length=128)
+    title: str = Field(default="", max_length=256)
+    cwd: str = Field(default="", max_length=512)
     meta: dict = {}
 
 
@@ -79,23 +80,23 @@ class PlaybackControlRequest(BaseModel):
 
 
 class DirectSessionCreateRequest(BaseModel):
-    cwd: str = ""
-    control_method: str = "walk-app-server"
-    model: Optional[str] = None
-    title: str = ""
+    cwd: str = Field(default="", max_length=512)
+    control_method: str = Field(default="walk-app-server", max_length=64)
+    model: Optional[str] = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9._:-]{1,64}$")
+    title: str = Field(default="", max_length=256)
 
 
 class DirectTurnRequest(BaseModel):
-    prompt: str
-    request_id: Optional[str] = None
-    input_method: str = "text"
+    prompt: str = Field(min_length=1, max_length=16000)
+    request_id: Optional[str] = Field(default=None, max_length=128)
+    input_method: str = Field(default="text", max_length=32)
 
 
 class WristReply(BaseModel):
-    message_id: str
-    session_id: str
-    request_id: str
-    text: str
+    message_id: str = Field(min_length=1, max_length=128)
+    session_id: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(min_length=1, max_length=128)
+    text: str = Field(min_length=1, max_length=4000)
 
 
 class WristSpeech(BaseModel):
@@ -103,9 +104,9 @@ class WristSpeech(BaseModel):
 
 
 class DirectSteerRequest(BaseModel):
-    prompt: str
-    request_id: Optional[str] = None
-    expected_turn_id: Optional[str] = None
+    prompt: str = Field(min_length=1, max_length=16000)
+    request_id: Optional[str] = Field(default=None, max_length=128)
+    expected_turn_id: Optional[str] = Field(default=None, max_length=128)
 
 
 def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Optional[str] = None, pairing_key: Optional[str] = None) -> FastAPI:
@@ -152,11 +153,45 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
     expected = b"Basic " + base64.b64encode(("walk:" + password).encode())
 
     pair_until = time.time() + 3600
-    cookie = hmac.digest(password.encode(), b"walk-browser-v1", "sha256").hex()
+    cookie_secret_path = cfg.data_dir / ".cookie_secret"
+    if cookie_secret_path.exists():
+        cookie_salt = cookie_secret_path.read_text(encoding="utf-8").strip().encode()
+    else:
+        cookie_salt = secrets.token_hex(32).encode()
+        try:
+            cookie_secret_path.write_text(cookie_salt.decode(), encoding="utf-8")
+            os.chmod(cookie_secret_path, 0o600)
+        except OSError:
+            pass
+    cookie = hmac.digest(password.encode(), b"walk-browser-v2:" + cookie_salt, "sha256").hex()
+    auth_failures: dict[str, list[float]] = {}
+    pair_failures = 0
+    _auth_logger = logging.getLogger(__name__)
+
+    def _client_ip(request: Request) -> str:
+        return (request.client.host if request.client else "unknown") or "unknown"
+
+    def _is_rate_limited(ip: str, now: float) -> bool:
+        recent = [t for t in auth_failures.get(ip, []) if now - t < 60.0]
+        if recent:
+            auth_failures[ip] = recent
+        else:
+            auth_failures.pop(ip, None)
+        return len(recent) >= 20
+
+    def _record_auth_failure(ip: str, path: str, now: float) -> None:
+        recent = [t for t in auth_failures.get(ip, []) if now - t < 60.0]
+        recent.append(now)
+        auth_failures[ip] = recent
+        _auth_logger.warning("Walk auth failure from %s on %s (%d/min)", ip, path, len(recent))
 
     @app.middleware("http")
     async def authenticate(request, call_next):
-        nonlocal pairing_key
+        nonlocal pairing_key, pair_failures
+        now = time.monotonic()
+        ip = _client_ip(request)
+        if _is_rate_limited(ip, now):
+            return Response(status_code=429, headers={"Retry-After": "60"})
         if cfg.mobile_only and request.headers.get("sec-fetch-site") == "cross-site" and request.method != "GET":
             return Response(status_code=403)
         if cfg.mobile_only and request.url.path == "/pair":
@@ -167,20 +202,30 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
                 <script>const key=location.hash.slice(1); history.replaceState(null,"","/pair");
                 fetch("/pair",{method:"POST",headers:{"X-Walk-Pair":key}}).then(r=>{
                 if(r.ok)location.replace("/");else document.querySelector("p").textContent="Code used or expired. Open Walk and sign in with your desktop password."})</script>
-                <a style="color:#93c5fd" href="/">Open Walk</a>""", media_type="text/html", headers={"Cache-Control":"no-store"})
+                <a style="color:#93c5fd" href="/">Open Walk</a>""", media_type="text/html", headers={
+                    "Cache-Control": "no-store",
+                    "X-Content-Type-Options": "nosniff",
+                    "X-Frame-Options": "DENY",
+                    "Referrer-Policy": "no-referrer",
+                })
             if (request.method == "POST" and pairing_key and time.time() < pair_until
                     and secrets.compare_digest(request.headers.get("x-walk-pair","").encode(), pairing_key.encode())):
                 pairing_key = None
                 response = Response(status_code=204)
                 response.set_cookie("walk_access", cookie, max_age=30*86400, httponly=True,
-                                    secure=request.url.scheme=="https", samesite="strict")
+                                    secure=True, samesite="strict")
                 return response
+            pair_failures += 1
+            if pair_failures >= 5:
+                pairing_key = None
+            _record_auth_failure(ip, "/pair", now)
             return Response(status_code=403)
+        basic_ok = secrets.compare_digest(request.headers.get("authorization", "").encode(), expected)
         paired = cfg.mobile_only and secrets.compare_digest(request.cookies.get("walk_access","").encode(), cookie.encode())
-        if (not paired or request.url.path.startswith("/api/desktop/")) and not secrets.compare_digest(
-            request.headers.get("authorization", "").encode(), expected
-        ):
+        if (not paired or request.url.path.startswith("/api/desktop/")) and not basic_ok:
+            _record_auth_failure(ip, request.url.path, now)
             return Response(status_code=401, headers={"WWW-Authenticate": 'Basic realm="Walk Voice"'})
+        request.state.cookie_only_auth = paired and not basic_ok
         if cfg.mobile_only and request.url.path in ("/api/sessions/new", "/api/sessions/attach"):
             return Response(status_code=403)
         if cfg.mobile_only and request.method == "POST" and request.url.path in ("/api/voice-turn", "/api/text-turn") and not router.store.active_session_id:
@@ -192,6 +237,11 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
                 return Response(status_code=403)
         response = await call_next(request)
         response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        if not request.url.path.startswith("/api/"):
+            response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'"
         return response
 
     @app.get("/api/health")
@@ -246,39 +296,51 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
             return {"workspaces": project_order}
 
     @app.get("/api/mobile/inbox")
-    async def mobile_inbox():
+    async def mobile_inbox(request: Request):
+        cookie_only = getattr(request.state, "cookie_only_auth", False)
+        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1"
         with router.store.db.connection() as conn:
-            answers = conn.execute("""
+            answers = conn.execute(f"""
                 SELECT m.id, m.session_id, m.markdown_text AS body, m.created_at,
-                       s.title, s.project, m.listened_at
-                FROM messages m JOIN sessions s ON m.session_id=s.id
-                WHERE m.role='assistant' AND (s.control_method='walk-app-server'
-                      OR json_extract(s.meta_json,'$.desktop')=1)
-                ORDER BY m.seq DESC LIMIT 30
+                       s.title, s.project, s.provider, m.listened_at
+                FROM messages m
+                JOIN sessions s ON m.session_id = s.id
+                JOIN (
+                    SELECT session_id, MAX(seq) AS max_seq
+                    FROM messages
+                    WHERE role = 'assistant'
+                    GROUP BY session_id
+                ) latest ON latest.session_id = m.session_id AND latest.max_seq = m.seq
+                WHERE m.role = 'assistant'
+                  AND (s.control_method = 'walk-app-server' {desktop_clause})
+                ORDER BY m.seq DESC LIMIT 25
             """).fetchall()
         return {"answers": [dict(row) for row in answers]}
 
     @app.get("/api/wrist")
-    async def wrist_inbox():
+    async def wrist_inbox(request: Request):
         # Keep WCSession messages within its interactive payload limit.
+        cookie_only = getattr(request.state, "cookie_only_auth", False)
+        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1"
         with router.store.db.connection() as conn:
-            answers = conn.execute("""
+            answers = conn.execute(f"""
                 SELECT m.id, m.session_id AS session, substr(m.markdown_text,1,520) AS body,
                        substr(s.title,1,64) AS title, m.created_at AS date
                 FROM messages m JOIN sessions s ON m.session_id=s.id
                 WHERE m.role='assistant' AND (s.control_method='walk-app-server'
-                      OR json_extract(s.meta_json,'$.desktop')=1)
+                      {desktop_clause})
                 ORDER BY m.seq DESC LIMIT 10
             """).fetchall()
         return [dict(row) for row in answers]
 
     @app.get("/api/wrist/{message_id}")
-    async def wrist_read(message_id: str, offset: int = 0):
+    async def wrist_read(message_id: str, request: Request, offset: int = 0):
         msg = router.store.db.get_message(message_id)
         if not msg or msg["role"] != "assistant" or offset < 0:
             raise HTTPException(404, "Answer not found")
         session = router.store.db.get_session(msg["session_id"])
-        if not session or (session["control_method"] != "walk-app-server" and not (desktop and session["meta"].get("desktop"))):
+        allow_desktop = bool(desktop and not getattr(request.state, "cookie_only_auth", False))
+        if not session or (session["control_method"] != "walk-app-server" and not (allow_desktop and session["meta"].get("desktop"))):
             raise HTTPException(403, "Walk conversations only")
         text = msg["markdown_text"]
         return {"body": text[offset:offset+3000], "next": offset+3000 if len(text)>offset+3000 else 0}
@@ -352,12 +414,13 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
     wrist_failures: dict[str, dict[str, str]] = {}
 
     @app.post("/api/wrist", status_code=202)
-    async def wrist_reply(req: WristReply):
+    async def wrist_reply(req: WristReply, request: Request):
         msg = router.store.db.get_message(req.message_id)
         if not msg or msg["role"] != "assistant" or msg["session_id"] != req.session_id:
             raise HTTPException(409, "Answer does not belong to this conversation")
         session = router.store.db.get_session(req.session_id)
-        if not session or (session["control_method"] != "walk-app-server" and not (desktop and session["meta"].get("desktop"))):
+        allow_desktop = bool(desktop and not getattr(request.state, "cookie_only_auth", False))
+        if not session or (session["control_method"] != "walk-app-server" and not (allow_desktop and session["meta"].get("desktop"))):
             raise HTTPException(403, "Walk conversations only")
         text = req.text.strip()
         rid = req.request_id.strip()
@@ -419,10 +482,12 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
         return {"status": "accepted", "request_id": rid}
 
     @app.get("/api/mobile/history/{session_id}")
-    async def mobile_history(session_id: str, before_seq: Optional[int] = None):
+    async def mobile_history(session_id: str, request: Request, before_seq: Optional[int] = None):
         session = router.store.db.get_session(session_id)
         if not session:
             raise HTTPException(404, "Conversation not found")
+        if getattr(request.state, "cookie_only_auth", False) and session["meta"].get("desktop"):
+            raise HTTPException(403, "Basic authentication required for desktop conversations")
         rows = router.store.get_messages(session_id, before_seq=before_seq, limit=40, latest=True)
         failure = wrist_failures.get(session_id)
         return {
@@ -456,12 +521,13 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
 
     @app.post("/api/sessions/attach")
     async def attach_session(req: AttachDiscoveredRequest):
+        safe_meta = {k: v for k, v in (req.meta or {}).items() if k not in ("transcript_path", "jsonl_path")}
         rec = router.store.attach_discovered(
             backend=req.backend,
             external_id=req.external_session_id,
             title=req.title,
             cwd=req.cwd,
-            meta=req.meta,
+            meta=safe_meta,
         )
         return {"active_session": rec.to_dict()}
 
@@ -481,8 +547,19 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
         session_id: Optional[str] = Form(None),
         request_id: Optional[str] = Form(None),
     ):
+        max_audio_bytes = 15 * 1024 * 1024
         try:
-            data = await audio.read()
+            chunks = []
+            total = 0
+            while True:
+                chunk = await audio.read(65536)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_audio_bytes:
+                    raise HTTPException(413, "Audio clip exceeds 15 MB limit.")
+                chunks.append(chunk)
+            data = b"".join(chunks)
             out = await router.handle_voice_turn(
                 data,
                 filename=audio.filename or "clip.webm",
@@ -490,11 +567,14 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
                 request_id=request_id,
             )
             return out.to_dict()
+        except HTTPException:
+            raise
         except Exception as exc:
+            logging.getLogger(__name__).warning("Voice turn error: %s", exc, exc_info=True)
             active = router.store.get_or_create_active()
             return {
                 "transcript": "",
-                "reply_text": f"Voice turn error: {exc}",
+                "reply_text": "Voice turn failed. Check the Walk bridge log for details.",
                 "spoken_text": "",
                 "backend": active.backend,
                 "session_id": active.id,
@@ -502,7 +582,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
                 "cwd": active.cwd,
                 "audio_url": "",
                 "is_command": False,
-                "error": str(exc),
+                "error": "Voice turn failed.",
                 "timing_ms": {},
             }
 

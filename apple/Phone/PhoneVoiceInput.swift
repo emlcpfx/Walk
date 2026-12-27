@@ -1,9 +1,11 @@
 import AVFoundation
+import os
 import Speech
 import SwiftUI
 import UIKit
 
 @MainActor @Observable final class PhoneVoiceCapture {
+    private static let logger = Logger(subsystem: PhoneAPI.appIdentifier, category: "VoiceCapture")
     private var session: UUID?
     private var engine: AVAudioEngine?
     private var recognizer: SFSpeechRecognizer?
@@ -11,8 +13,10 @@ import UIKit
     private var recognition: SFSpeechRecognitionTask?
     private var expiry: Task<Void, Never>?
     private var quietExpiry: Task<Void, Never>?
+    private var autoSendTask: Task<Void, Never>?
     private var commandConfirmation: Task<Void, Never>?
     private var pendingCommand: WatchVoiceCommand?
+    private var bargeInTriggered = false
     private(set) var error: String?
     var isListening: Bool { session != nil }
     var isRecording: Bool { engine != nil }
@@ -22,6 +26,7 @@ import UIKit
         automatic: Bool = false,
         playingText: String? = nil,
         onBargeIn: (() -> Void)? = nil,
+        onBargeInFalseAlarm: (() -> Void)? = nil,
         onSend: (() -> Void)?,
         onCommand: ((WatchVoiceCommand) -> Void)? = nil
     ) async {
@@ -30,6 +35,8 @@ import UIKit
         session = id
         error = nil
         var bargedIn = playingText == nil
+        bargeInTriggered = false
+        let existingPrefix = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedPlaying = Self.normalizeWords(playingText ?? "")
         do {
             if SFSpeechRecognizer.authorizationStatus() != .authorized {
@@ -47,7 +54,12 @@ import UIKit
             let recognizer = try PhoneDictation.makeRecognizer()
             let request = PhoneDictation.makeRequest(allowsSendCommand: onSend != nil || onCommand != nil)
             if onCommand != nil {
-                request.contextualStrings += ["next", "stop", "OK stop", "okay stop", "pause"]
+                request.contextualStrings += [
+                    "next", "stop", "OK stop", "okay stop", "pause",
+                    "resume", "keep going", "repeat", "go back",
+                    "faster", "slower", "read code", "full answer",
+                    "summarize", "scratch that", "abort", "send it"
+                ]
             }
             let audio = AVAudioSession.sharedInstance()
             try audio.setCategory(.playAndRecord, mode: .default,
@@ -56,13 +68,14 @@ import UIKit
                 try? audio.setPrefersEchoCancelledInput(true)
             }
             try audio.setActive(true)
+            let externalRoute = Self.hasExternalAudioRoute(audio)
             var hwAEC = false
             if #available(iOS 18.2, *) {
                 hwAEC = audio.isEchoCancelledInputEnabled
             }
             let engine = AVAudioEngine()
             let input = engine.inputNode
-            if playingText != nil && !hwAEC {
+            if playingText != nil && !hwAEC && !externalRoute {
                 try? input.setVoiceProcessingEnabled(true)
             }
             let format = input.outputFormat(forBus: 0)
@@ -70,10 +83,9 @@ import UIKit
                 try? audio.setActive(false, options: .notifyOthersOnDeactivation)
                 throw WalkError(message: "The iPhone microphone is unavailable.")
             }
-            UserDefaults.standard.set(
-                "started playing=\(playingText != nil) hwAEC=\(hwAEC) sr=\(Int(format.sampleRate))",
-                forKey: "lastPhoneBargeInDiagnostic"
-            )
+            #if DEBUG
+            Self.logger.debug("Voice capture started playing=\(playingText != nil) hwAEC=\(hwAEC) ext=\(externalRoute) sr=\(Int(format.sampleRate))")
+            #endif
             input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.tap(request))
             self.engine = engine
             self.recognizer = recognizer
@@ -85,25 +97,24 @@ import UIKit
                     guard let self, self.session == id else { return }
                     if let recognized {
                         if let onCommand, Self.endsWithStopCommand(recognized) {
-                            self.commandConfirmation?.cancel()
-                            self.commandConfirmation = nil
-                            self.pendingCommand = nil
-                            text.wrappedValue = ""
+                            self.cancelPendingTasks()
+                            text.wrappedValue = existingPrefix
                             self.stop()
+                            WalkEarcon.shared.play(.micClosed)
                             onCommand(.stop)
                             return
                         }
-                        if let command = WatchVoiceCommand(transcript: recognized) {
+                        if let command = WatchVoiceCommand(transcript: recognized, existingDraft: existingPrefix) {
                             if case .send(let message) = command {
-                                self.commandConfirmation?.cancel()
-                                self.commandConfirmation = nil
-                                self.pendingCommand = nil
+                                self.cancelPendingTasks()
                                 if !bargedIn {
                                     bargedIn = true
+                                    self.bargeInTriggered = true
                                     onBargeIn?()
                                 }
                                 text.wrappedValue = message
                                 self.stop()
+                                WalkEarcon.shared.play(.sent)
                                 if let onCommand {
                                     onCommand(.send(message))
                                 } else {
@@ -111,18 +122,25 @@ import UIKit
                                 }
                                 return
                             }
-                            if case .stop = command, let onCommand {
-                                self.commandConfirmation?.cancel()
-                                self.commandConfirmation = nil
-                                self.pendingCommand = nil
+                            if case .clearDraft = command {
+                                self.cancelPendingTasks()
                                 text.wrappedValue = ""
                                 self.stop()
+                                WalkEarcon.shared.play(.micClosed)
+                                onCommand?(.clearDraft)
+                                return
+                            }
+                            if case .stop = command, let onCommand {
+                                self.cancelPendingTasks()
+                                text.wrappedValue = existingPrefix
+                                self.stop()
+                                WalkEarcon.shared.play(.micClosed)
                                 onCommand(.stop)
                                 return
                             }
                             if let onCommand {
-                                self.confirmStandalone(command, text: text, onCommand: onCommand)
-                                text.wrappedValue = recognized
+                                self.confirmStandalone(command, text: text, existingPrefix: existingPrefix, onCommand: onCommand)
+                                text.wrappedValue = Self.combine(existingPrefix, recognized)
                                 if !finished { return }
                             }
                         } else {
@@ -131,25 +149,35 @@ import UIKit
                             self.pendingCommand = nil
                         }
                         if !bargedIn {
-                            if Self.shouldTriggerBargeIn(recognized: recognized, playingWords: normalizedPlaying) {
+                            if Self.shouldTriggerBargeIn(
+                                recognized: recognized,
+                                playingWords: normalizedPlaying,
+                                externalRoute: externalRoute
+                            ) {
                                 bargedIn = true
-                                UserDefaults.standard.set(
-                                    "bargedIn: \(String(recognized.prefix(80)))",
-                                    forKey: "lastPhoneBargeInDiagnostic"
-                                )
+                                self.bargeInTriggered = true
                                 onBargeIn?()
-                                text.wrappedValue = recognized
+                                text.wrappedValue = Self.combine(existingPrefix, recognized)
+                                self.armQuietTimeout(
+                                    sessionID: id,
+                                    text: text,
+                                    existingPrefix: existingPrefix,
+                                    onFalseAlarm: onBargeInFalseAlarm
+                                )
+                                self.armAutoSendIfEnabled(sessionID: id, text: text, onSend: onSend, onCommand: onCommand)
                             }
                         } else {
-                            text.wrappedValue = recognized
+                            text.wrappedValue = Self.combine(existingPrefix, recognized)
+                            self.armAutoSendIfEnabled(sessionID: id, text: text, onSend: onSend, onCommand: onCommand)
                         }
                     }
                     if finished {
-                        if let onCommand, let command = WatchVoiceCommand(transcript: text.wrappedValue) {
+                        if let onCommand, let command = WatchVoiceCommand(transcript: text.wrappedValue, existingDraft: "") {
                             if case .send(let message) = command {
                                 text.wrappedValue = message
+                                WalkEarcon.shared.play(.sent)
                             } else {
-                                text.wrappedValue = ""
+                                text.wrappedValue = existingPrefix
                             }
                             self.stop()
                             onCommand(command)
@@ -164,22 +192,24 @@ import UIKit
             }
             try engine.start()
             if playingText == nil {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                WalkEarcon.shared.play(.micReady)
             }
             expiry = Task {
                 do { try await Task.sleep(for: .seconds(55)) }
                 catch { return }
-                if session == id { stop() }
+                if session == id {
+                    WalkEarcon.shared.play(.micClosed)
+                    stop()
+                }
             }
             if automatic && playingText == nil {
-                armQuietTimeout(sessionID: id, text: text)
+                armQuietTimeout(sessionID: id, text: text, existingPrefix: existingPrefix, onFalseAlarm: nil)
             }
         } catch {
             guard session == id else { return }
-            UserDefaults.standard.set(
-                "error: \((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)",
-                forKey: "lastPhoneBargeInDiagnostic"
-            )
+            #if DEBUG
+            Self.logger.error("Voice capture error: \(error.localizedDescription, privacy: .public)")
+            #endif
             self.error = error.localizedDescription
             stop()
         }
@@ -187,18 +217,78 @@ import UIKit
 
     func playbackFinished(updating text: Binding<String>) {
         guard let id = session, quietExpiry == nil else { return }
-        armQuietTimeout(sessionID: id, text: text)
+        armQuietTimeout(sessionID: id, text: text, existingPrefix: "", onFalseAlarm: nil)
     }
 
-    private func armQuietTimeout(sessionID id: UUID, text: Binding<String>) {
+    private func armQuietTimeout(
+        sessionID id: UUID,
+        text: Binding<String>,
+        existingPrefix: String,
+        onFalseAlarm: (() -> Void)?
+    ) {
         quietExpiry?.cancel()
         quietExpiry = Task {
             do { try await Task.sleep(for: .seconds(20)) }
             catch { return }
-            if session == id && text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            guard session == id else { return }
+            let current = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if current.isEmpty || current == existingPrefix {
+                let wasBargeIn = bargeInTriggered
                 stop()
+                WalkEarcon.shared.play(.micClosed)
+                if wasBargeIn {
+                    onFalseAlarm?()
+                }
             }
         }
+    }
+
+    private func armAutoSendIfEnabled(
+        sessionID id: UUID,
+        text: Binding<String>,
+        onSend: (() -> Void)?,
+        onCommand: ((WatchVoiceCommand) -> Void)?
+    ) {
+        autoSendTask?.cancel()
+        autoSendTask = nil
+        guard UserDefaults.standard.bool(forKey: "walkAutoSendPause"),
+              onSend != nil || onCommand != nil else { return }
+        let draft = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.normalizeWords(draft).count >= 2 else { return }
+        autoSendTask = Task {
+            do { try await Task.sleep(for: .milliseconds(1800)) }
+            catch { return }
+            guard session == id else { return }
+            let finalText = text.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !finalText.isEmpty else { return }
+            self.stop()
+            WalkEarcon.shared.play(.sent)
+            if let onCommand {
+                onCommand(.send(finalText))
+            } else {
+                onSend?()
+            }
+        }
+    }
+
+    private func cancelPendingTasks() {
+        commandConfirmation?.cancel()
+        commandConfirmation = nil
+        pendingCommand = nil
+        autoSendTask?.cancel()
+        autoSendTask = nil
+    }
+
+    private static func combine(_ prefix: String, _ addition: String) -> String {
+        let trimmedAdd = addition.trimmingCharacters(in: .whitespacesAndNewlines)
+        if prefix.isEmpty { return addition }
+        if trimmedAdd.isEmpty { return prefix }
+        return prefix + " " + trimmedAdd
+    }
+
+    static func hasExternalAudioRoute(_ audio: AVAudioSession = .sharedInstance()) -> Bool {
+        let external: Set<AVAudioSession.Port> = [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .headphones, .usbAudio]
+        return audio.currentRoute.outputs.contains { external.contains($0.portType) }
     }
 
     private static func normalizeWords(_ raw: String) -> [String] {
@@ -217,17 +307,21 @@ import UIKit
         return false
     }
 
-    private static func shouldTriggerBargeIn(recognized: String, playingWords: [String]) -> Bool {
+    private static func shouldTriggerBargeIn(
+        recognized: String,
+        playingWords: [String],
+        externalRoute: Bool
+    ) -> Bool {
         let heard = normalizeWords(recognized)
         guard !heard.isEmpty else { return false }
         if WatchVoiceCommand(transcript: recognized) != nil || endsWithStopCommand(recognized) { return true }
-        if playingWords.isEmpty { return heard.count >= 1 }
-        // Ignore words that match a contiguous slice of the currently spoken Kokoro text (speaker bleed).
+        // With headphones/AirPods there is no speaker bleed, so accept any spoken word immediately.
+        if externalRoute || playingWords.isEmpty { return heard.count >= 1 }
+        // On built-in speaker, ignore words that match a contiguous slice of the currently spoken Kokoro text.
         let playingJoined = " " + playingWords.joined(separator: " ") + " "
         let heardJoined = " " + heard.joined(separator: " ") + " "
         if playingJoined.contains(heardJoined) { return false }
         let playingSet = Set(playingWords)
-        // Trigger on the very first substantive non-echo word so short replies can be cut off immediately.
         if heard.contains(where: { $0.count >= 3 && !playingSet.contains($0) }) {
             return true
         }
@@ -237,6 +331,7 @@ import UIKit
     private func confirmStandalone(
         _ command: WatchVoiceCommand,
         text: Binding<String>,
+        existingPrefix: String,
         onCommand: @escaping (WatchVoiceCommand) -> Void
     ) {
         guard command != pendingCommand else { return }
@@ -247,7 +342,7 @@ import UIKit
             do { try await Task.sleep(for: .milliseconds(450)) }
             catch { return }
             guard session == id else { return }
-            text.wrappedValue = ""
+            text.wrappedValue = existingPrefix
             stop()
             onCommand(command)
         }
@@ -259,9 +354,12 @@ import UIKit
         expiry = nil
         quietExpiry?.cancel()
         quietExpiry = nil
+        autoSendTask?.cancel()
+        autoSendTask = nil
         commandConfirmation?.cancel()
         commandConfirmation = nil
         pendingCommand = nil
+        bargeInTriggered = false
         if let engine {
             engine.stop()
             engine.inputNode.removeTap(onBus: 0)
@@ -321,7 +419,9 @@ import UIKit
             .buttonStyle(.borderedProminent)
             if capture.isListening && !capture.isRecording { ProgressView("Starting dictation…") }
             if capture.isRecording && (onSend != nil || onCommand != nil) {
-                Text(onCommand != nil ? "Say “send reply”, “next”, or “stop”." : "Say “send reply” to send.")
+                Text(onCommand != nil
+                     ? "Say “send reply”, “stop”, “resume”, “repeat”, “faster”, or “next”."
+                     : "Say “send reply” to send.")
                     .font(.caption)
             }
             if let error = capture.error { Text(error).font(.caption) }
@@ -334,7 +434,9 @@ import UIKit
         }
         .onDisappear { capture.stop() }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .background { capture.stop() }
+            if phase == .background && !UserDefaults.standard.bool(forKey: "pocketWalkMode") {
+                capture.stop()
+            }
         }
     }
 }

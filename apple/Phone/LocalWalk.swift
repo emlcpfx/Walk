@@ -1,3 +1,4 @@
+import AVFoundation
 import FoundationModels
 import SwiftUI
 
@@ -53,9 +54,37 @@ enum WalkRoute: String, Identifiable {
         return "Project-free Ask Walk requires iOS 26 and Apple Intelligence. Desktop bridge conversations still work."
     }
 
+    private static var storageURL: URL? {
+        guard let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let folder = dir.appendingPathComponent("WalkPrivate", isDirectory: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        var mutableFolder = folder
+        try? mutableFolder.setResourceValues(values)
+        return folder.appendingPathComponent("local_walk_messages.json")
+    }
+
     private init() {
-        messages = UserDefaults.standard.data(forKey: Self.key)
-            .flatMap { try? JSONDecoder().decode([ConversationHistory.Message].self, from: $0) } ?? []
+        if let url = Self.storageURL, let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode([ConversationHistory.Message].self, from: data) {
+            messages = decoded
+        } else if let legacy = UserDefaults.standard.data(forKey: Self.key),
+                  let decoded = try? JSONDecoder().decode([ConversationHistory.Message].self, from: legacy) {
+            messages = decoded
+            Self.persist(decoded)
+            UserDefaults.standard.removeObject(forKey: Self.key)
+        } else {
+            messages = []
+        }
+    }
+
+    private static func persist(_ rows: [ConversationHistory.Message]) {
+        guard let url = storageURL, let data = try? JSONEncoder().encode(rows) else { return }
+        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        UserDefaults.standard.removeObject(forKey: key)
     }
 
     func ask(_ input: String, canNavigate: Bool = false) async throws -> String {
@@ -127,7 +156,7 @@ enum WalkRoute: String, Identifiable {
     private func append(_ text: String, role: String) {
         messages.append(.init(id: UUID().uuidString, role: role, markdown_text: text, seq: (messages.last?.seq ?? 0) + 1))
         messages = Array(messages.suffix(40))
-        if let data = try? JSONEncoder().encode(messages) { UserDefaults.standard.set(data, forKey: Self.key) }
+        Self.persist(messages)
     }
 }
 
@@ -138,6 +167,8 @@ struct LocalWalkView: View {
     @State private var draft = ""
     @State private var error = ""
     @State private var isVisible = false
+    @AppStorage("localWalkUseBridgeKokoro") private var useBridgeKokoro = false
+    @State private var localSynthesizer = AVSpeechSynthesizer()
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -207,14 +238,24 @@ struct LocalWalkView: View {
             }
             .navigationTitle("Walk on iPhone")
             .navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("Done") { dismiss() } }
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Toggle("Kokoro", isOn: $useBridgeKokoro)
+                        .toggleStyle(.button)
+                        .font(.caption)
+                        .help("Send on-device answers to your bridge for Kokoro speech")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
         }
-        .task { SiriConversation.useLocal() }
         .onAppear { isVisible = true }
         .onDisappear {
             isVisible = false
             voice.stop()
             speaker.stop()
+            localSynthesizer.stopSpeaking(at: .immediate)
         }
         .onChange(of: speaker.finishedSequence) { _, _ in
             guard isVisible, !WatchPresence.shared.isActiveOnWrist,
@@ -291,7 +332,13 @@ struct LocalWalkView: View {
             if walk.messages.count > previousCount,
                let reply = walk.messages.last(where: { $0.role == "assistant" }),
                !WatchPresence.shared.isActiveOnWrist && !voice.isListening {
-                speaker.play(reply.id, text: reply.markdown_text, desktop: PhoneAPI.base, automatic: true)
+                if useBridgeKokoro {
+                    speaker.play(reply.id, text: reply.markdown_text, desktop: PhoneAPI.base, automatic: true)
+                } else {
+                    localSynthesizer.stopSpeaking(at: .immediate)
+                    let utterance = AVSpeechUtterance(string: reply.markdown_text)
+                    localSynthesizer.speak(utterance)
+                }
             }
         } catch {
             draft = text

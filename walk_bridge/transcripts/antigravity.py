@@ -77,14 +77,15 @@ def _lookup_summary_metadata(transcript_path: Path, conv_id: str) -> dict[str, A
             for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
         ]
         for table in tables:
+            safe_table = '"' + table.replace('"', '""') + '"'
             cols = {
                 r["name"]
-                for r in conn.execute(f"PRAGMA table_info({table})").fetchall()
+                for r in conn.execute(f"PRAGMA table_info({safe_table})").fetchall()
             }
             if "conversation_id" not in cols:
                 continue
             row = conn.execute(
-                f"SELECT * FROM {table} WHERE conversation_id = ?",
+                f"SELECT * FROM {safe_table} WHERE conversation_id = ?",
                 (conv_id,),
             ).fetchone()
             if row is not None:

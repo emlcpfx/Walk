@@ -20,7 +20,7 @@ def test_mobile_pairing_and_pinned_watch_reply(isolated_config, monkeypatch):
         sent.append((sid, text, kwargs["request_id"]))
         finished.set()
     monkeypatch.setattr(router.direct, "submit_turn", submit)
-    with TestClient(app) as client:
+    with TestClient(app, base_url="https://testserver") as client:
         assert client.get("/api/wrist").status_code == 401
         assert client.get("/api/mobile/inbox").status_code == 401
         assert client.post("/pair", headers={"X-Walk-Pair":"bad"}).status_code == 403

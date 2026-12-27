@@ -2,6 +2,7 @@ import SwiftUI
 import WatchConnectivity
 import AVFoundation
 #if os(iOS)
+import MediaPlayer
 import UIKit
 #else
 import WatchKit
@@ -9,6 +10,9 @@ import WatchKit
 
 struct Answer: Codable, Hashable, Identifiable {
     let id, session, body, title, date: String
+    var project: String? = nil
+    var provider: String? = nil
+    var listenedAt: Double? = nil
 }
 struct Page: Decodable { let body: String; let next: Int }
 struct WatchSpeechChunk: Codable { let bytes: Data?; let next: Int }
@@ -196,6 +200,10 @@ struct Inbox: View {
     @State private var voice = PhoneVoiceCapture()
     private var speaker = AnswerSpeaker.shared
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("pocketWalkMode") private var pocketWalkMode = false
+    @AppStorage("walkPlaybackMode") private var playbackMode = "full"
+    @State private var lastAutoplayedSessionID: String?
+    private var canRunVoiceLoop: Bool { scenePhase == .active || pocketWalkMode }
 
     private var visibleConversations: [Answer] {
         var seenSessions = Set<String>()
@@ -277,6 +285,18 @@ struct Inbox: View {
                             }
                             .font(.footnote)
                             .disabled(voice.isListening)
+                            if speaker.isPlaying || speaker.isPaused {
+                                Button("-10s", systemImage: "gobackward.10") {
+                                    speaker.skipBackward(10)
+                                }
+                                .labelStyle(.iconOnly)
+                                .font(.footnote)
+                                Button(speaker.rateLabel) {
+                                    speaker.cycleRate()
+                                }
+                                .font(.caption.monospacedDigit())
+                                .buttonStyle(.bordered)
+                            }
                             if !autoplayQueue.isEmpty {
                                 Button("Next", systemImage: "forward.fill") {
                                     skipToNextQueued()
@@ -364,62 +384,79 @@ struct Inbox: View {
                 }
             }
         }
-        .task(id: scenePhase) {
-            guard scenePhase == .active else { return }
+        .task(id: canRunVoiceLoop) {
+            guard canRunVoiceLoop else { return }
             while !Task.isCancelled {
                 await refresh()
                 do { try await Task.sleep(for: .seconds(4)) }
                 catch { return }
             }
         }
-        .onAppear { isVisible = true }
+        .onAppear {
+            isVisible = true
+            speaker.onRemoteNext = { skipToNextQueued() }
+            speaker.onRemoteToggleMic = {
+                guard let target = currentCard ?? visibleConversations.first else { return }
+                currentCard = target
+                if voice.isListening {
+                    voice.stop()
+                } else {
+                    speaker.pause(deactivateSession: false)
+                    Task {
+                        await voice.start(
+                            updating: $quickDraft,
+                            automatic: false,
+                            onSend: { Task { await sendQuickReply(for: target) } },
+                            onCommand: { handleQuickCommand($0, for: target) }
+                        )
+                    }
+                }
+            }
+        }
         .onDisappear {
             isVisible = false
             voice.stop()
+            speaker.onRemoteNext = nil
+            speaker.onRemoteToggleMic = nil
             UIApplication.shared.isIdleTimerDisabled = false
         }
         .onChange(of: voice.isListening) { _, listening in
             if !listening { advanceInboxQueueIfIdle() }
         }
         .onChange(of: speaker.isPlaying || speaker.isPreparing || voice.isListening || quickSending) { _, busy in
-            UIApplication.shared.isIdleTimerDisabled = isVisible && busy
+            UIApplication.shared.isIdleTimerDisabled = isVisible && busy && !pocketWalkMode
         }
         .onChange(of: speaker.isPlaying) { _, playing in
-            guard playing, isVisible, !isCoveredBySheet, scenePhase == .active,
+            guard playing, isVisible, !isCoveredBySheet, canRunVoiceLoop,
                   !voice.isListening, !quickSending,
                   quickDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   let target = currentCard, speaker.selectedID == target.id else { return }
             Task { @MainActor in
-                do { try await Task.sleep(for: .milliseconds(200)) }
-                catch { return }
-                guard isVisible, !isCoveredBySheet, scenePhase == .active,
-                      speaker.isPlaying, speaker.selectedID == target.id,
-                      !voice.isListening, !quickSending,
-                      quickDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 await voice.start(
                     updating: $quickDraft,
                     automatic: true,
                     playingText: target.body,
-                    onBargeIn: { speaker.stop(deactivateSession: false) },
+                    onBargeIn: { speaker.pause(deactivateSession: false) },
+                    onBargeInFalseAlarm: { Task { await speaker.resumeAsync() } },
                     onSend: { Task { await sendQuickReply(for: target) } },
                     onCommand: { handleQuickCommand($0, for: target) }
                 )
             }
         }
         .onChange(of: speaker.finishedSequence) { _, _ in
-            guard isVisible, !isCoveredBySheet, scenePhase == .active,
+            guard isVisible, !isCoveredBySheet, canRunVoiceLoop,
                   !WatchPresence.shared.isActiveOnWrist,
                   let target = currentCard,
                   speaker.lastFinishedID == target.id else { return }
             if voice.isListening {
                 voice.playbackFinished(updating: $quickDraft)
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                WalkEarcon.shared.play(.micReady)
                 return
             }
             Task { @MainActor in
-                do { try await Task.sleep(for: .milliseconds(250)) }
+                do { try await Task.sleep(for: .milliseconds(150)) }
                 catch { return }
-                guard isVisible, !isCoveredBySheet, scenePhase == .active,
+                guard isVisible, !isCoveredBySheet, canRunVoiceLoop,
                       !WatchPresence.shared.isActiveOnWrist,
                       currentCard?.id == target.id,
                       !speaker.isPlaying, !speaker.isPreparing,
@@ -435,8 +472,19 @@ struct Inbox: View {
         }
     }
 
+    private func sessionAnnouncement(for answer: Answer) -> String? {
+        defer { lastAutoplayedSessionID = answer.session }
+        guard let previous = lastAutoplayedSessionID, previous != answer.session else { return nil }
+        let providerLabel = (answer.provider ?? "").capitalized
+        let projectLabel = answer.project ?? answer.title
+        if !providerLabel.isEmpty && !projectLabel.isEmpty {
+            return "\(providerLabel) in \(projectLabel)."
+        }
+        return projectLabel.isEmpty ? nil : "\(projectLabel)."
+    }
+
     private func advanceInboxQueueIfIdle() {
-        guard isVisible, !isCoveredBySheet, scenePhase == .active,
+        guard isVisible, !isCoveredBySheet, canRunVoiceLoop,
               !WatchPresence.shared.isActiveOnWrist,
               !speaker.isPreparing, !speaker.isPlaying, !speaker.isPaused,
               !voice.isListening, !quickSending,
@@ -447,9 +495,11 @@ struct Inbox: View {
         quickStatus = ""
         quickRequestID = UUID().uuidString
         let desktop = PhoneAPI.base
+        let header = sessionAnnouncement(for: next)
         Task {
             let fullText = (try? await PhoneAPI.fullAnswerText(next.id, on: desktop)) ?? next.body
-            speaker.play(next.id, text: fullText, desktop: desktop, automatic: true)
+            let spoken = header.map { "\($0) \(fullText)" } ?? fullText
+            speaker.play(next.id, text: spoken, desktop: desktop, automatic: true, title: next.title, useSegmented: header == nil)
         }
     }
 
@@ -465,9 +515,11 @@ struct Inbox: View {
             let next = autoplayQueue.removeFirst()
             currentCard = next
             let desktop = PhoneAPI.base
+            let header = sessionAnnouncement(for: next)
             Task {
                 let fullText = (try? await PhoneAPI.fullAnswerText(next.id, on: desktop)) ?? next.body
-                speaker.play(next.id, text: fullText, desktop: desktop, automatic: true)
+                let spoken = header.map { "\($0) \(fullText)" } ?? fullText
+                speaker.play(next.id, text: spoken, desktop: desktop, automatic: true, title: next.title, useSegmented: header == nil)
             }
         }
     }
@@ -484,6 +536,41 @@ struct Inbox: View {
             speaker.pause()
             quickDraft = ""
             quickStatus = "Paused."
+        case .resume:
+            quickDraft = ""
+            quickStatus = ""
+            Task { await speaker.resumeAsync() }
+        case .repeatBack:
+            quickDraft = ""
+            speaker.skipBackward(10)
+        case .faster:
+            quickDraft = ""
+            speaker.adjustRate(by: 0.25)
+            quickStatus = "Speed \(speaker.rateLabel)"
+        case .slower:
+            quickDraft = ""
+            speaker.adjustRate(by: -0.25)
+            quickStatus = "Speed \(speaker.rateLabel)"
+        case .readCode:
+            quickDraft = ""
+            speaker.play(answer.id, text: answer.body, desktop: PhoneAPI.base, automatic: false, title: answer.title, modeOverride: "full", readCode: true)
+        case .fullAnswer:
+            quickDraft = ""
+            playbackMode = "full"
+            speaker.play(answer.id, text: answer.body, desktop: PhoneAPI.base, automatic: false, title: answer.title, modeOverride: "full")
+        case .briefAnswer:
+            quickDraft = ""
+            playbackMode = "brief"
+            speaker.play(answer.id, text: answer.body, desktop: PhoneAPI.base, automatic: false, title: answer.title, modeOverride: "brief")
+        case .clearDraft:
+            quickDraft = ""
+            quickStatus = "Cleared."
+        case .abort:
+            quickDraft = ""
+            Task {
+                try? await PhoneAPI.interruptSession(answer.session, on: PhoneAPI.base)
+                quickStatus = "Interrupt sent."
+            }
         }
     }
 
@@ -542,8 +629,13 @@ struct Inbox: View {
         guard !loading else { return }
         loading = true; defer { loading = false }
         do {
-            let data = try await Link.shared.request(["action":"inbox"])
-            let latest = try JSONDecoder().decode([Answer].self, from: data)
+            let latest: [Answer]
+            if let grouped = try? await PhoneAPI.mobileInbox() {
+                latest = grouped
+            } else {
+                let data = try await Link.shared.request(["action":"inbox"])
+                latest = try JSONDecoder().decode([Answer].self, from: data)
+            }
             let incomingIDs = Set(latest.map(\.id))
             if !hasLoadedOnce {
                 hasLoadedOnce = true
@@ -551,7 +643,7 @@ struct Inbox: View {
             } else {
                 let unseen = latest.reversed().filter { !seenIDs.contains($0.id) }
                 seenIDs.formUnion(incomingIDs)
-                if !unseen.isEmpty && isVisible && !isCoveredBySheet && !WatchPresence.shared.isActiveOnWrist && scenePhase == .active {
+                if !unseen.isEmpty && isVisible && !isCoveredBySheet && !WatchPresence.shared.isActiveOnWrist && canRunVoiceLoop {
                     for item in unseen where !autoplayQueue.contains(where: { $0.id == item.id }) && currentCard?.id != item.id {
                         autoplayQueue.append(item)
                     }
@@ -573,6 +665,25 @@ struct Inbox: View {
     private nonisolated(unsafe) var routeObserver: NSObjectProtocol?
     private var cache: [(id: String, data: Data)] = []
     private var autoplayedOrder: [String] = []
+    #if os(iOS)
+    private var segmentBridge: URL?
+    private var segmentMessageID: String?
+    private var segmentMode: String = "full"
+    private var segmentReadCode = false
+    private var currentSegmentIndex = 0
+    private var totalSegments = 1
+    private var nextSegmentTask: Task<Data?, Never>?
+    private var nowPlayingTitle: String = "Walk"
+    var onRemoteNext: (() -> Void)?
+    var onRemoteToggleMic: (() -> Void)?
+    #endif
+    private(set) var playbackRate: Float = {
+        let saved = UserDefaults.standard.float(forKey: "walkPlaybackRate")
+        return (saved >= 0.75 && saved <= 2.0) ? saved : 1.0
+    }()
+    var rateLabel: String {
+        playbackRate == 1.0 ? "1x" : String(format: "%.2gx", playbackRate)
+    }
     private(set) var selectedID: String?
     private(set) var isAutomatic = false
     var isPreparing: Bool { load != nil }
@@ -601,6 +712,7 @@ struct Inbox: View {
                 self.stop()
             }
         }
+        configureRemoteCommands()
         #endif
         updateActiveRoute()
     }
@@ -626,16 +738,25 @@ struct Inbox: View {
     }
 
     #if os(iOS)
-    func toggle(_ id: String, text: String, desktop: URL) {
+    func toggle(_ id: String, text: String, desktop: URL, title: String = "Walk") {
         if selectedID == id {
             if isPreparing { stop(); return }
             if isPlaying { pause(); return }
             if isPaused { Task { await resumeAsync() }; return }
         }
-        play(id, text: text, desktop: desktop, automatic: false)
+        play(id, text: text, desktop: desktop, automatic: false, title: title)
     }
 
-    func play(_ id: String, text: String, desktop: URL, automatic: Bool = false) {
+    func play(
+        _ id: String,
+        text: String,
+        desktop: URL,
+        automatic: Bool = false,
+        title: String = "Walk",
+        modeOverride: String? = nil,
+        readCode: Bool = false,
+        useSegmented: Bool = true
+    ) {
         if automatic {
             if WatchPresence.shared.isActiveOnWrist { return }
             guard !autoplayedOrder.contains(id) else { return }
@@ -643,16 +764,160 @@ struct Inbox: View {
             if autoplayedOrder.count > 64 { autoplayedOrder.removeFirst(autoplayedOrder.count - 64) }
         }
         let bridge = PhoneAPI.speechBridge(for: desktop)
-        start(id: id, automatic: automatic) { try await PhoneAPI.kokoroAudio(text, on: bridge) }
+        let mode = modeOverride ?? (UserDefaults.standard.string(forKey: "walkPlaybackMode") ?? "full")
+        nowPlayingTitle = title
+        clearSegmentState()
+        let canSegment = useSegmented && UUID(uuidString: id) != nil
+        if canSegment {
+            segmentBridge = bridge
+            segmentMessageID = id
+            segmentMode = mode
+            segmentReadCode = readCode
+            currentSegmentIndex = 0
+            totalSegments = 1
+        }
+        start(id: id, automatic: automatic, bypassCache: modeOverride != nil || readCode) { [weak self] in
+            if canSegment,
+               let first = try? await PhoneAPI.playbackSegment(messageID: id, index: 0, mode: mode, readCode: readCode, on: bridge) {
+                await MainActor.run {
+                    self?.totalSegments = max(1, first.totalSegments)
+                    self?.currentSegmentIndex = 0
+                    self?.prefetchNextSegment()
+                }
+                return first.audio
+            }
+            await MainActor.run { self?.clearSegmentState() }
+            return try await PhoneAPI.kokoroAudio(text, on: bridge)
+        }
     }
 
-    func replay(_ id: String, text: String, desktop: URL) {
-        if selectedID == id, let player {
+    func replay(_ id: String, text: String, desktop: URL, title: String = "Walk") {
+        if selectedID == id, totalSegments <= 1, let player {
             player.currentTime = 0
             Task { await resumeAsync() }
             return
         }
-        play(id, text: text, desktop: desktop, automatic: false)
+        play(id, text: text, desktop: desktop, automatic: false, title: title)
+    }
+
+    func skipBackward(_ seconds: TimeInterval = 10) {
+        guard let player else { return }
+        player.currentTime = max(0, player.currentTime - seconds)
+        if !isPlaying {
+            Task { await resumeAsync() }
+        } else {
+            updateNowPlayingInfo()
+        }
+    }
+
+    func cycleRate() {
+        let steps: [Float] = [1.0, 1.25, 1.5, 1.75]
+        let nextIndex = (steps.firstIndex(where: { abs($0 - playbackRate) < 0.05 }).map { $0 + 1 } ?? 0) % steps.count
+        setRate(steps[nextIndex])
+    }
+
+    func adjustRate(by delta: Float) {
+        let clamped = max(0.75, min(2.0, (playbackRate + delta) * 4.0).rounded() / 4.0)
+        setRate(clamped)
+    }
+
+    func setRate(_ rate: Float) {
+        playbackRate = rate
+        UserDefaults.standard.set(rate, forKey: "walkPlaybackRate")
+        if let player {
+            player.enableRate = true
+            player.rate = rate
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func clearSegmentState() {
+        nextSegmentTask?.cancel()
+        nextSegmentTask = nil
+        segmentBridge = nil
+        segmentMessageID = nil
+        currentSegmentIndex = 0
+        totalSegments = 1
+    }
+
+    private func prefetchNextSegment() {
+        let nextIdx = currentSegmentIndex + 1
+        guard nextIdx < totalSegments,
+              let bridge = segmentBridge,
+              let msgID = segmentMessageID else {
+            nextSegmentTask = nil
+            return
+        }
+        let mode = segmentMode
+        let readCode = segmentReadCode
+        nextSegmentTask?.cancel()
+        nextSegmentTask = Task {
+            try? await PhoneAPI.playbackSegment(messageID: msgID, index: nextIdx, mode: mode, readCode: readCode, on: bridge).audio
+        }
+    }
+
+    private func configureRemoteCommands() {
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isPaused {
+                    await self.resumeAsync()
+                } else if !self.isPlaying {
+                    self.onRemoteToggleMic?()
+                }
+            }
+            return .success
+        }
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.pause() }
+            return .success
+        }
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                if self.isPlaying {
+                    self.pause()
+                } else if self.isPaused {
+                    await self.resumeAsync()
+                } else {
+                    self.onRemoteToggleMic?()
+                }
+            }
+            return .success
+        }
+        center.nextTrackCommand.isEnabled = true
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.onRemoteNext?() }
+            return .success
+        }
+        center.previousTrackCommand.isEnabled = true
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skipBackward(10) }
+            return .success
+        }
+        center.skipBackwardCommand.isEnabled = true
+        center.skipBackwardCommand.preferredIntervals = [10]
+        center.skipBackwardCommand.addTarget { [weak self] _ in
+            Task { @MainActor in self?.skipBackward(10) }
+            return .success
+        }
+    }
+
+    private func updateNowPlayingInfo() {
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: nowPlayingTitle,
+            MPMediaItemPropertyArtist: "Walk · Kokoro",
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0,
+        ]
+        if let player {
+            info[MPMediaItemPropertyPlaybackDuration] = player.duration
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentTime
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
     #else
     func toggle(_ answerID: String) {
@@ -705,7 +970,7 @@ struct Inbox: View {
         if cache.count > 6 { cache.removeFirst(cache.count - 6) }
     }
 
-    private func start(id: String, automatic: Bool, loadAudio: @escaping () async throws -> Data) {
+    private func start(id: String, automatic: Bool, bypassCache: Bool = false, loadAudio: @escaping () async throws -> Data) {
         stop()
         selectedID = id
         isAutomatic = automatic
@@ -719,11 +984,11 @@ struct Inbox: View {
                 }
                 #endif
                 let data: Data
-                if let cached = cachedData(for: id) {
+                if !bypassCache, let cached = cachedData(for: id) {
                     data = cached
                 } else {
                     data = try await loadAudio()
-                    storeCache(id: id, data: data)
+                    if !bypassCache { storeCache(id: id, data: data) }
                 }
                 try Task.checkCancellation()
                 #if os(iOS)
@@ -749,6 +1014,8 @@ struct Inbox: View {
                     player = try AVAudioPlayer(data: data)
                 }
                 player.delegate = self
+                player.enableRate = true
+                player.rate = playbackRate
                 player.prepareToPlay()
                 self.player = player
                 updateActiveRoute()
@@ -758,6 +1025,9 @@ struct Inbox: View {
                 }
                 isPlaying = true
                 isPaused = false
+                #if os(iOS)
+                updateNowPlayingInfo()
+                #endif
             } catch {
                 guard !Task.isCancelled else { return }
                 load = nil
@@ -787,6 +1057,9 @@ struct Inbox: View {
         player.pause()
         isPlaying = false
         isPaused = true
+        #if os(iOS)
+        updateNowPlayingInfo()
+        #endif
         if deactivateSession {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
@@ -798,11 +1071,16 @@ struct Inbox: View {
         do {
             try await activateAudioSession()
             updateActiveRoute()
+            player.enableRate = true
+            player.rate = playbackRate
             guard player.play() else {
                 throw WalkError(message: "Unable to resume Kokoro audio.")
             }
             isPlaying = true
             isPaused = false
+            #if os(iOS)
+            updateNowPlayingInfo()
+            #endif
         } catch {
             self.error = error.localizedDescription
         }
@@ -814,12 +1092,18 @@ struct Inbox: View {
         finishTask?.cancel()
         finishTask = nil
         pendingPlaybackID = nil
+        #if os(iOS)
+        clearSegmentState()
+        #endif
         isPlaying = false
         isPaused = false
         isAutomatic = false
         guard let player else { return }
         self.player = nil
         player.stop()
+        #if os(iOS)
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        #endif
         if deactivateSession {
             try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
         }
@@ -874,8 +1158,39 @@ struct Inbox: View {
             let wasAuto = self.isAutomatic
             self.isPlaying = false
             self.isPaused = false
-            self.isAutomatic = false
             self.player = nil
+            #if os(iOS)
+            if flag, self.currentSegmentIndex + 1 < self.totalSegments,
+               let nextTask = self.nextSegmentTask {
+                self.currentSegmentIndex += 1
+                self.prefetchNextSegment()
+                if let nextData = await nextTask.value {
+                    do {
+                        let nextPlayer: AVAudioPlayer
+                        if let hinted = try? AVAudioPlayer(data: nextData, fileTypeHint: AVFileType.mp3.rawValue) {
+                            nextPlayer = hinted
+                        } else {
+                            nextPlayer = try AVAudioPlayer(data: nextData)
+                        }
+                        nextPlayer.delegate = self
+                        nextPlayer.enableRate = true
+                        nextPlayer.rate = self.playbackRate
+                        nextPlayer.prepareToPlay()
+                        self.player = nextPlayer
+                        if nextPlayer.play() {
+                            self.isPlaying = true
+                            self.isPaused = false
+                            self.updateNowPlayingInfo()
+                            return
+                        }
+                    } catch {
+                        self.error = "Kokoro segment playback failed."
+                    }
+                }
+            }
+            self.clearSegmentState()
+            #endif
+            self.isAutomatic = false
             self.finishTask?.cancel()
             if flag, let finishedID {
                 #if os(watchOS)
@@ -950,6 +1265,10 @@ struct Detail: View {
     @State private var typing = false
     @State private var systemDictation = false
     @Environment(\.scenePhase) private var scenePhase
+    @AppStorage("pocketWalkMode") private var pocketWalkMode = false
+    @AppStorage("walkPlaybackMode") private var playbackMode = "full"
+    @State private var lastAutoplayedSessionID: String?
+    private var canRunVoiceLoop: Bool { scenePhase == .active || pocketWalkMode }
     private var speaker: AnswerSpeaker { queue.speaker }
 
     private var activeFailure: String? {
@@ -1169,6 +1488,8 @@ struct Detail: View {
         case .stop:
             queue.pausePlayback()
             status = "Playback paused."
+        default:
+            break
         }
     }
 

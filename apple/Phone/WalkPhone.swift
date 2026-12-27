@@ -1,3 +1,4 @@
+import AppIntents
 import AVFoundation
 import SwiftUI
 import Security
@@ -74,8 +75,10 @@ enum PhoneAPI {
         case "siriRead":
             let answer = try await SiriWalk.read()
             return try JSONEncoder().encode(answer)
-        default:
+        case "inbox", "read", "reply":
             break
+        default:
+            throw WalkError(message: "Unsupported Walk action.")
         }
         let desktop = base
         var url=desktop.appendingPathComponent("api/wrist")
@@ -90,7 +93,7 @@ enum PhoneAPI {
     }
 
     static func speechBridge(for desktop: URL) -> URL {
-        MacPairing.current?.url ?? desktop
+        desktop
     }
 
     static func fullAnswerText(_ id: String, on desktop: URL) async throws -> String {
@@ -123,6 +126,78 @@ enum PhoneAPI {
             throw WalkError(message: "Invalid speech audio.")
         }
         return audio
+    }
+
+    struct MobileInboxResponse: Decodable {
+        struct Row: Decodable {
+            let id: String
+            let session_id: String
+            let body: String
+            let created_at: Double
+            let title: String
+            let project: String?
+            let provider: String?
+            let listened_at: Double?
+        }
+        let answers: [Row]
+    }
+
+    static func mobileInbox(on desktop: URL = base) async throws -> [Answer] {
+        let url = desktop.appendingPathComponent("api/mobile/inbox")
+        let data = try await request(url)
+        let decoded = try JSONDecoder().decode(MobileInboxResponse.self, from: data)
+        return decoded.answers.map {
+            Answer(
+                id: $0.id,
+                session: $0.session_id,
+                body: $0.body,
+                title: $0.title,
+                date: String(Int($0.created_at)),
+                project: $0.project,
+                provider: $0.provider,
+                listenedAt: $0.listened_at
+            )
+        }
+    }
+
+    struct PlaybackSegmentResponse: Decodable {
+        let segment_index: Int
+        let total_segments: Int
+        let audio_url: String?
+        let text: String?
+    }
+
+    static func playbackSegment(
+        messageID: String,
+        index: Int,
+        mode: String,
+        readCode: Bool = false,
+        on bridge: URL
+    ) async throws -> (audio: Data, totalSegments: Int) {
+        var components = URLComponents(
+            url: bridge.appendingPathComponent("api/playback/\(messageID)/segments/\(index)"),
+            resolvingAgainstBaseURL: false
+        )!
+        var items = [URLQueryItem(name: "mode", value: mode)]
+        if readCode { items.append(URLQueryItem(name: "read_code", value: "true")) }
+        components.queryItems = items
+        guard let url = components.url else { throw WalkError(message: "Invalid playback URL.") }
+        let metaData = try await request(url, timeout: 35)
+        let meta = try JSONDecoder().decode(PlaybackSegmentResponse.self, from: metaData)
+        guard let audioPath = meta.audio_url, !audioPath.isEmpty else {
+            throw WalkError(message: "Playback audio unavailable.")
+        }
+        let audioURL = bridge.appendingPathComponent(audioPath.trimmingCharacters(in: CharacterSet(charactersIn: "/")))
+        let audio = try await request(audioURL, timeout: 30)
+        guard !audio.isEmpty, audio.count <= 10_000_000 else {
+            throw WalkError(message: "Invalid speech audio.")
+        }
+        return (audio, meta.total_segments)
+    }
+
+    static func interruptSession(_ sessionID: String, on desktop: URL) async throws {
+        let url = desktop.appendingPathComponent("api/direct/sessions/\(sessionID)/interrupt")
+        _ = try await request(url, body: [:], timeout: 10)
     }
 
     static func request(_ url: URL, body: [String:String]? = nil, timeout: TimeInterval = 15) async throws -> Data {
@@ -400,6 +475,11 @@ actor WatchSpeechRelay {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("useMac") private var useMac = false
     @AppStorage("walkProvider") private var provider = "codex"
+    @AppStorage("pocketWalkMode") private var pocketWalkMode = false
+    @AppStorage("walkEarconsEnabled") private var earconsEnabled = true
+    @AppStorage("walkAutoSendPause") private var autoSendPause = false
+    @AppStorage("walkPlaybackMode") private var playbackMode = "full"
+    @State private var pendingMacPairing: MacPairing?
     init() {
         _ = MacPairing.current
         _ = Link.shared
@@ -546,7 +626,29 @@ actor WatchSpeechRelay {
                         needsMicrophonePermission = mic != .granted
                         microphonePermissionDenied = mic == .denied
                         localCapabilityNotice = LocalWalk.capabilityNotice
+                        if let pending = MacPairing.consumePendingImport() {
+                            pendingMacPairing = pending
+                        }
                     }
+                }
+                .alert(
+                    "Replace Paired Mac?",
+                    isPresented: Binding(
+                        get: { pendingMacPairing != nil },
+                        set: { if !$0 { pendingMacPairing = nil } }
+                    ),
+                    presenting: pendingMacPairing
+                ) { pair in
+                    Button("Pair", role: .destructive) {
+                        MacPairing.acceptPendingImport(pair)
+                        pendingMacPairing = nil
+                        refreshID = UUID()
+                    }
+                    Button("Cancel", role: .cancel) {
+                        pendingMacPairing = nil
+                    }
+                } message: { pair in
+                    Text("Host: \(pair.url.host ?? pair.url.absoluteString)\nFingerprint: \(pair.fingerprint)")
                 }
                 .task(id: scenePhase) {
                     guard scenePhase == .active else { return }
@@ -559,8 +661,18 @@ actor WatchSpeechRelay {
                 }
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        if !useMac {
-                            Menu("Bridge settings", systemImage: "gearshape") {
+                        Menu("Walk settings", systemImage: "gearshape") {
+                            Toggle("Pocket Walk Mode (keep awake in background)", isOn: $pocketWalkMode)
+                            Toggle("Audio earcons", isOn: $earconsEnabled)
+                            Toggle("Auto-send on pause", isOn: $autoSendPause)
+                            Picker("Speech length", selection: $playbackMode) {
+                                Text("Full answer").tag("full")
+                                Text("Brief TL;DR").tag("brief")
+                            }
+                            Divider()
+                            ShortcutsLink()
+                            if !useMac {
+                                Divider()
                                 Button("Bridge address") { editingBridge = true }
                                 Button("Password") {
                                     password = ""

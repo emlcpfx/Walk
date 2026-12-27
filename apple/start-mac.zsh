@@ -17,7 +17,7 @@ from pathlib import Path
 label,plist,root=sys.argv[1:]
 env={k:os.environ[k] for k in ("PATH","WALK_MAC_ADDRESS","WALK_MAC_PORT","WALK_MAC_ROOT","WALK_CODEX_CLI","WALK_WORKSPACES_ROOT","WALK_KOKORO_PYTHON","HF_HUB_OFFLINE") if k in os.environ}
 with open(plist,"wb") as f:
-    plistlib.dump(dict(Label=label, WorkingDirectory=os.getcwd(), RunAtLoad=True,
+    plistlib.dump(dict(Label=label, WorkingDirectory=os.getcwd(), RunAtLoad=True, Umask=0o077,
         ProgramArguments=[str(Path.cwd()/".venv/bin/python"),"-m","walk_bridge.mac_mobile"],
         EnvironmentVariables=env,StandardErrorPath=root+"/bridge.log"), f)
 PY

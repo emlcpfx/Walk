@@ -25,6 +25,8 @@ def _warmup_kokoro(app) -> None:
 
 
 def main():
+    if hasattr(os, "umask"):
+        os.umask(0o077)
     home = Path.home()
     root = Path(os.getenv("WALK_MAC_ROOT", home / "Library/Application Support/WalkLocal")).expanduser()
     cfg = BridgeConfig(mobile_only=True, data_dir=root / "mobile",
@@ -36,8 +38,15 @@ def main():
     async def native_only(request, call_next):
         path = request.url.path
         if request.headers.get("origin") or not (
-            path in ("/api/state", "/api/wrist") or
-            path.startswith(("/api/desktop/", "/api/mobile/history/", "/api/wrist/"))
+            path in ("/api/state", "/api/wrist", "/api/mobile/inbox", "/api/playback/control") or
+            path.startswith((
+                "/api/desktop/",
+                "/api/mobile/history/",
+                "/api/wrist/",
+                "/api/playback/",
+                "/api/audio/",
+                "/api/direct/sessions/",
+            ))
         ):
             return Response(status_code=403)
         return await call_next(request)

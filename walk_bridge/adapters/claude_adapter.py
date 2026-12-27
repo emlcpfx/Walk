@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -29,9 +30,12 @@ class ClaudeAdapter(AgentAdapter):
         cwd = session.cwd if session.cwd and Path(session.cwd).exists() else str(self.config.default_cwd)
 
         prompt = f"{self.config.voice_style_instruction}\n\nUser: {user_text}"
-        cmd = [cli, "-p", prompt, "--output-format", "json"]
+        cmd = [cli, "--output-format", "json"]
         if session.external_session_id:
+            if session.external_session_id.startswith("-"):
+                raise RuntimeError("Invalid Claude session ID.")
             cmd.extend(["--resume", session.external_session_id])
+        cmd.extend(["-p", "--", prompt])
 
         try:
             proc = await asyncio.to_thread(
@@ -52,7 +56,8 @@ class ClaudeAdapter(AgentAdapter):
         stderr = (proc.stderr or "").strip()
 
         if proc.returncode != 0 and not stdout:
-            raise RuntimeError(f"Claude Code failed ({proc.returncode}): {stderr[-300:]}")
+            safe_err = re.sub(r"(?i)(bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)", "[REDACTED]", stderr[-300:])
+            raise RuntimeError(f"Claude Code failed ({proc.returncode}): {safe_err}")
 
         full_text = stdout
         new_session_id = session.external_session_id

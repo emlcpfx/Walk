@@ -4,10 +4,19 @@ from __future__ import annotations
 
 import json
 import queue
+import re
 import subprocess
 import threading
 import uuid
 from typing import Any, Callable, Iterator, Optional
+
+_SECRET_PATTERN = re.compile(
+    r"(?i)(bearer\s+\S+|sk-[A-Za-z0-9_-]{8,}|(?:api[_-]?key|token|secret|password)\s*[=:]\s*\S+)"
+)
+
+
+def _sanitize_stderr(text: str) -> str:
+    return _SECRET_PATTERN.sub("[REDACTED]", text or "")
 
 from .base import (
     ControllerCapabilities,
@@ -106,15 +115,17 @@ class CodexCliController(SessionController):
             resolved_model = model if model is not None else (existing.model if existing else "")
 
         if external_session_id:
+            if external_session_id.startswith("-"):
+                raise ControllerError("Invalid external session ID.")
             cmd = [exe, "exec", "resume", "--json", "--skip-git-repo-check"]
             if resolved_model:
                 cmd.extend(["-m", resolved_model])
-            cmd.extend([external_session_id, prompt])
+            cmd.extend(["--", external_session_id, prompt])
         else:
             cmd = [exe, "exec", "--json", "--skip-git-repo-check", "-C", resolved_cwd]
             if resolved_model:
                 cmd.extend(["-m", resolved_model])
-            cmd.append(prompt)
+            cmd.extend(["--", prompt])
 
         proc = self._popen_factory(
             cmd,
@@ -256,13 +267,14 @@ class CodexCliController(SessionController):
                 error_text="Interrupted by user.",
             )
 
+        safe_stderr = _sanitize_stderr(stderr_tail)
         if returncode != 0 or (error_text and not last_agent_text):
             raise ControllerError(
-                error_text or f"Codex CLI exited with code {returncode}: {stderr_tail}"
+                error_text or f"Codex CLI exited with code {returncode}: {safe_stderr}"
             )
 
         if not last_agent_text:
-            raise ControllerError(f"Codex CLI returned no message (code {returncode}): {stderr_tail}")
+            raise ControllerError(f"Codex CLI returned no message (code {returncode}): {safe_stderr}")
 
         return ControllerTurnResult(
             external_session_id=discovered_thread_id,

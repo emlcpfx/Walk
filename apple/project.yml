@@ -26,6 +26,11 @@ targets:
       path: Generated/Phone.plist
       properties:
         CFBundleDisplayName: Walk
+        INAlternativeAppNames:
+          - INAlternativeAppName: CodeWalk
+            INAlternativeAppNamePronunciationHint: code walk
+          - INAlternativeAppName: Walk Voice
+            INAlternativeAppNamePronunciationHint: walk voice
         NSLocalNetworkUsageDescription: Connect to your Walk desktop through your private network.
         NSSpeechRecognitionUsageDescription: Transcribe Walk messages and searches on this iPhone.
         NSMicrophoneUsageDescription: Dictate Walk messages and searches.

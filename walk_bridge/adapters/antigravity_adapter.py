@@ -93,9 +93,12 @@ class AntigravityAdapter(AgentAdapter):
             + " Do not check car_voice_enabled or create HTML audio players; reply directly with plain spoken text."
         ]
         if not session.history and session.meta.get("transcript_path"):
-            prior = _read_antigravity_transcript_context(str(session.meta["transcript_path"]))
-            if prior:
-                parts.append(f"Prior Antigravity conversation context:\n{prior}")
+            candidate = Path(str(session.meta["transcript_path"])).resolve()
+            brain_root = self.config.antigravity_brain_dir.resolve()
+            if candidate.is_relative_to(brain_root):
+                prior = _read_antigravity_transcript_context(str(candidate))
+                if prior:
+                    parts.append(f"Prior Antigravity conversation context:\n{prior}")
         elif session.history:
             recent = "\n".join(f"{h.role.title()}: {h.text[:450]}" for h in session.history[-8:])
             parts.append(f"Recent walk session context:\n{recent}")
@@ -126,8 +129,8 @@ class AntigravityAdapter(AgentAdapter):
                 raise RuntimeError(f"Antigravity CreateConversation failed ({r.status_code}): {r.text[:240]}")
             conv = r.json().get("conversation", {})
             conv_id = str(conv.get("id") or "")
-            if not conv_id:
-                raise RuntimeError("Antigravity did not return a conversation ID.")
+            if not conv_id or "/" in conv_id or "\\" in conv_id or ".." in conv_id:
+                raise RuntimeError("Antigravity returned an invalid conversation ID.")
 
             # Poll until RUN_STATE_IDLE (up to 3 minutes, fast 0.4s interval)
             for _ in range(450):
@@ -144,7 +147,10 @@ class AntigravityAdapter(AgentAdapter):
                 if run_state == "RUN_STATE_IDLE":
                     break
 
-        transcript_path = self.config.antigravity_brain_dir / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+        brain_root = self.config.antigravity_brain_dir.resolve()
+        transcript_path = (brain_root / conv_id / ".system_generated" / "logs" / "transcript.jsonl").resolve()
+        if not transcript_path.is_relative_to(brain_root):
+            raise RuntimeError("Antigravity transcript path escaped brain directory.")
         full_text = _extract_last_assistant_reply(transcript_path)
         if not full_text:
             full_text = "Antigravity finished the turn, but no spoken reply was found in the transcript."

@@ -55,7 +55,8 @@ class LocalWhisperSTT:
     def transcribe_bytes(self, audio_bytes: bytes, filename_hint: str = "clip.webm") -> str:
         if not audio_bytes or len(audio_bytes) < 400:
             return ""
-        suffix = Path(filename_hint).suffix or ".webm"
+        raw_suffix = (Path(filename_hint).suffix or ".webm").lower()
+        suffix = raw_suffix if raw_suffix in {".webm", ".mp4", ".m4a", ".wav", ".ogg", ".aac"} else ".webm"
         with tempfile.TemporaryDirectory(prefix="walk_stt_") as tmpdir:
             src_path = Path(tmpdir) / f"input{suffix}"
             wav_path = Path(tmpdir) / "normalized.wav"
