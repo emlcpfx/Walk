@@ -32,14 +32,18 @@ import UIKit
         var bargedIn = playingText == nil
         let normalizedPlaying = Self.normalizeWords(playingText ?? "")
         do {
-            guard await PhoneDictation.requestPermission() else {
-                throw WalkError(message: "Allow Speech Recognition for Walk in Settings.")
+            if SFSpeechRecognizer.authorizationStatus() != .authorized {
+                guard await PhoneDictation.requestPermission() else {
+                    throw WalkError(message: "Allow Speech Recognition for Walk in Settings.")
+                }
+                guard session == id else { return }
             }
-            guard session == id else { return }
-            guard await AVAudioApplication.requestRecordPermission() else {
-                throw WalkError(message: "Allow microphone access for Walk in Settings.")
+            if AVAudioApplication.shared.recordPermission != .granted {
+                guard await AVAudioApplication.requestRecordPermission() else {
+                    throw WalkError(message: "Allow microphone access for Walk in Settings.")
+                }
+                guard session == id else { return }
             }
-            guard session == id else { return }
             let recognizer = try PhoneDictation.makeRecognizer()
             let request = PhoneDictation.makeRequest(allowsSendCommand: onSend != nil || onCommand != nil)
             if onCommand != nil {
@@ -52,14 +56,25 @@ import UIKit
                 try? audio.setPrefersEchoCancelledInput(true)
             }
             try audio.setActive(true)
+            var hwAEC = false
+            if #available(iOS 18.2, *) {
+                hwAEC = audio.isEchoCancelledInputEnabled
+            }
             let engine = AVAudioEngine()
             let input = engine.inputNode
+            if playingText != nil && !hwAEC {
+                try? input.setVoiceProcessingEnabled(true)
+            }
             let format = input.outputFormat(forBus: 0)
             guard input.inputFormat(forBus: 0).channelCount > 0, format.sampleRate > 0, format.channelCount > 0 else {
                 try? audio.setActive(false, options: .notifyOthersOnDeactivation)
                 throw WalkError(message: "The iPhone microphone is unavailable.")
             }
-            input.installTap(onBus: 0, bufferSize: 2048, format: format, block: Self.tap(request))
+            UserDefaults.standard.set(
+                "started playing=\(playingText != nil) hwAEC=\(hwAEC) sr=\(Int(format.sampleRate))",
+                forKey: "lastPhoneBargeInDiagnostic"
+            )
+            input.installTap(onBus: 0, bufferSize: 1024, format: format, block: Self.tap(request))
             self.engine = engine
             self.recognizer = recognizer
             self.request = request
@@ -69,6 +84,15 @@ import UIKit
                 Task { @MainActor in
                     guard let self, self.session == id else { return }
                     if let recognized {
+                        if let onCommand, Self.endsWithStopCommand(recognized) {
+                            self.commandConfirmation?.cancel()
+                            self.commandConfirmation = nil
+                            self.pendingCommand = nil
+                            text.wrappedValue = ""
+                            self.stop()
+                            onCommand(.stop)
+                            return
+                        }
                         if let command = WatchVoiceCommand(transcript: recognized) {
                             if case .send(let message) = command {
                                 self.commandConfirmation?.cancel()
@@ -109,6 +133,10 @@ import UIKit
                         if !bargedIn {
                             if Self.shouldTriggerBargeIn(recognized: recognized, playingWords: normalizedPlaying) {
                                 bargedIn = true
+                                UserDefaults.standard.set(
+                                    "bargedIn: \(String(recognized.prefix(80)))",
+                                    forKey: "lastPhoneBargeInDiagnostic"
+                                )
                                 onBargeIn?()
                                 text.wrappedValue = recognized
                             }
@@ -148,6 +176,10 @@ import UIKit
             }
         } catch {
             guard session == id else { return }
+            UserDefaults.standard.set(
+                "error: \((error as NSError).domain) \((error as NSError).code) \(error.localizedDescription)",
+                forKey: "lastPhoneBargeInDiagnostic"
+            )
             self.error = error.localizedDescription
             stop()
         }
@@ -175,22 +207,31 @@ import UIKit
             .map(String.init)
     }
 
+    private static func endsWithStopCommand(_ recognized: String) -> Bool {
+        let words = normalizeWords(recognized)
+        guard !words.isEmpty else { return false }
+        if words.suffix(1) == ["stop"] && words.count <= 4 { return true }
+        if words.suffix(2) == ["ok", "stop"] || words.suffix(2) == ["okay", "stop"] { return true }
+        if words.suffix(3) == ["o", "k", "stop"] { return true }
+        if words.suffix(2) == ["stop", "talking"] || words.suffix(2) == ["stop", "please"] { return true }
+        return false
+    }
+
     private static func shouldTriggerBargeIn(recognized: String, playingWords: [String]) -> Bool {
         let heard = normalizeWords(recognized)
         guard !heard.isEmpty else { return false }
-        if WatchVoiceCommand(transcript: recognized) != nil { return true }
-        guard heard.count >= 2 || recognized.count >= 6 else { return false }
-        if playingWords.isEmpty { return true }
+        if WatchVoiceCommand(transcript: recognized) != nil || endsWithStopCommand(recognized) { return true }
+        if playingWords.isEmpty { return heard.count >= 1 }
         // Ignore words that match a contiguous slice of the currently spoken Kokoro text (speaker bleed).
         let playingJoined = " " + playingWords.joined(separator: " ") + " "
         let heardJoined = " " + heard.joined(separator: " ") + " "
         if playingJoined.contains(heardJoined) { return false }
-        // Also ignore if every heard word appears in the playing text and fewer than 3 words were heard.
-        if heard.count < 3 {
-            let playingSet = Set(playingWords)
-            if heard.allSatisfy({ playingSet.contains($0) }) { return false }
+        let playingSet = Set(playingWords)
+        // Trigger on the very first substantive non-echo word so short replies can be cut off immediately.
+        if heard.contains(where: { $0.count >= 3 && !playingSet.contains($0) }) {
+            return true
         }
-        return true
+        return heard.count >= 2 && !heard.allSatisfy({ playingSet.contains($0) })
     }
 
     private func confirmStandalone(

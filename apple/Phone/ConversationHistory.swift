@@ -193,11 +193,6 @@ struct ConversationHistory: View {
                   let activeID = speaker.selectedID,
                   let activeMsg = rows.first(where: { $0.id == activeID }) else { return }
             Task { @MainActor in
-                do { try await Task.sleep(for: .milliseconds(200)) }
-                catch { return }
-                guard isVisible, scenePhase == .active, speaker.isPlaying, speaker.selectedID == activeID,
-                      !voice.isListening, pending == nil, !submitting,
-                      draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                 await voice.start(
                     updating: $draft,
                     automatic: true,
