@@ -33,6 +33,7 @@ targets:
           - $(PRODUCT_BUNDLE_IDENTIFIER).watch-replies
         UIBackgroundModes:
           - fetch
+          - audio
     dependencies:
       - target: WalkWatch
         embed: true

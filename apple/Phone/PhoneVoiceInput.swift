@@ -1,6 +1,7 @@
 import AVFoundation
 import Speech
 import SwiftUI
+import UIKit
 
 @MainActor @Observable final class PhoneVoiceCapture {
     private var session: UUID?
@@ -41,7 +42,8 @@ import SwiftUI
                 request.contextualStrings += ["next", "stop", "OK stop"]
             }
             let audio = AVAudioSession.sharedInstance()
-            try audio.setCategory(.playAndRecord, mode: .default)
+            try audio.setCategory(.playAndRecord, mode: .default,
+                                  options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
             try audio.setActive(true)
             let engine = AVAudioEngine()
             let input = engine.inputNode
@@ -105,6 +107,7 @@ import SwiftUI
                 }
             }
             try engine.start()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             expiry = Task {
                 do { try await Task.sleep(for: .seconds(55)) }
                 catch { return }

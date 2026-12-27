@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RecentWalkConversation: View {
     @State private var answer: Answer?
@@ -160,7 +161,7 @@ struct ConversationHistory: View {
             for _ in 0..<80 {
                 guard !Task.isCancelled && pending?.id == id else { return }
                 if !submitting { await refresh() }
-                do { try await Task.sleep(for: .seconds(3)) }
+                do { try await Task.sleep(for: .milliseconds(1200)) }
                 catch { return }
             }
             if pending?.id == id {
@@ -177,6 +178,13 @@ struct ConversationHistory: View {
             isVisible = false
             voice.stop()
             speaker.stop()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .onChange(of: voice.isListening) { _, listening in
+            if !listening { playNextQueuedIfIdle() }
+        }
+        .onChange(of: speaker.isPlaying || speaker.isPreparing || voice.isListening || pending != nil || submitting) { _, busy in
+            UIApplication.shared.isIdleTimerDisabled = isVisible && busy
         }
         .onChange(of: speaker.finishedSequence) { _, _ in
             guard isVisible, scenePhase == .active, !WatchPresence.shared.isActiveOnWrist,

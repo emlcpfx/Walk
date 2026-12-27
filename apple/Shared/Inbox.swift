@@ -1,7 +1,9 @@
 import SwiftUI
 import WatchConnectivity
 import AVFoundation
-#if os(watchOS)
+#if os(iOS)
+import UIKit
+#else
 import WatchKit
 #endif
 
@@ -31,7 +33,8 @@ struct WalkError: LocalizedError {
     var onWristBecameActive: (() -> Void)?
 
     var isActiveOnWrist: Bool {
-        activeUntil.map { ContinuousClock.now < $0 } ?? false
+        guard UIApplication.shared.applicationState != .active else { return false }
+        return activeUntil.map { ContinuousClock.now < $0 } ?? false
     }
 
     func noteActivity(active: Bool = true) {
@@ -373,6 +376,13 @@ struct Inbox: View {
         .onDisappear {
             isVisible = false
             voice.stop()
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        .onChange(of: voice.isListening) { _, listening in
+            if !listening { advanceInboxQueueIfIdle() }
+        }
+        .onChange(of: speaker.isPlaying || speaker.isPreparing || voice.isListening || quickSending) { _, busy in
+            UIApplication.shared.isIdleTimerDisabled = isVisible && busy
         }
         .onChange(of: speaker.finishedSequence) { _, _ in
             guard isVisible, !isCoveredBySheet, scenePhase == .active,
