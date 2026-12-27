@@ -356,6 +356,7 @@ struct Detail: View {
         .onChange(of: dictation.isListening || typing || systemDictation || !draft.isEmpty) { _, active in
             queue.setEditing(active)
         }
+        .task(id: answer.id) { queue.playOpenedAnswer(answer) }
         .task {
             do {
                 var offset = 0

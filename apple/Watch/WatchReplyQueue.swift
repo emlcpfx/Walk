@@ -30,6 +30,7 @@ import UserNotifications
         saved = UserDefaults.standard.data(forKey: Self.key)
             .flatMap { try? JSONDecoder().decode(Saved.self, from: $0) } ?? Saved()
         super.init()
+        advancing = !saved.ready.isEmpty
         UNUserNotificationCenter.current().delegate = self
     }
 
@@ -81,6 +82,11 @@ import UserNotifications
         paused = true
         advancing = false
         speaker.stop()
+    }
+
+    func playOpenedAnswer(_ answer: Answer) {
+        guard !paused, path.last?.id == answer.id, ready.contains(where: { $0.id == answer.id }) else { return }
+        speaker.play(answer.id)
     }
 
     func sync() async {
@@ -181,8 +187,11 @@ import UserNotifications
     private func playNextIfReady() {
         guard active, advancing, !paused, !editing, !sending, let next = ready.first else { return }
         advancing = false
-        path = [next]
-        speaker.play(next.id)
+        if path.last?.id == next.id {
+            playOpenedAnswer(next)
+        } else {
+            path = [next]
+        }
     }
 
     private func save() {
