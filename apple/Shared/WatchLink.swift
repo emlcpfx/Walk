@@ -12,9 +12,26 @@ final class Link: NSObject, WCSessionDelegate, @unchecked Sendable {
         }
     }
 
-    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {}
+    func session(_ session: WCSession, activationDidCompleteWith activationState: WCSessionActivationState, error: Error?) {
+        #if os(iOS)
+        if activationState == .activated {
+            pushMacPairingIfAvailable()
+        }
+        #else
+        if let data = session.receivedApplicationContext["macPairing"] as? Data {
+            WatchDirectAPI.save(data)
+        }
+        #endif
+    }
 
     #if os(iOS)
+    func pushMacPairingIfAvailable() {
+        guard WCSession.default.activationState == .activated,
+              let pair = MacPairing.current,
+              let data = try? JSONEncoder().encode(pair) else { return }
+        try? WCSession.default.updateApplicationContext(["macPairing": data])
+    }
+
     func sessionDidBecomeInactive(_ session: WCSession) {}
     func sessionDidDeactivate(_ session: WCSession) { session.activate() }
 
@@ -31,6 +48,7 @@ final class Link: NSObject, WCSessionDelegate, @unchecked Sendable {
     func session(_ session: WCSession, didReceiveMessage message: [String: Any],
                  replyHandler: @escaping ([String: Any]) -> Void) {
         nonisolated(unsafe) let handler = replyHandler
+        pushMacPairingIfAvailable()
         guard let packet = message as? [String: String] else {
             handler(["error": "Invalid request"])
             return
@@ -69,6 +87,12 @@ final class Link: NSObject, WCSessionDelegate, @unchecked Sendable {
     #endif
 
     #if os(watchOS)
+    func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+        if let data = applicationContext["macPairing"] as? Data {
+            WatchDirectAPI.save(data)
+        }
+    }
+
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         handleIncomingPush(userInfo)
     }
@@ -105,8 +129,19 @@ final class Link: NSObject, WCSessionDelegate, @unchecked Sendable {
                                       replyHandler: nil, errorHandler: nil)
     }
 
+    private func waitForReachablePhone() async -> Bool {
+        for _ in 0..<10 {
+            if WCSession.default.activationState == .activated && WCSession.default.isReachable {
+                return true
+            }
+            do { try await Task.sleep(for: .milliseconds(250)) }
+            catch { return false }
+        }
+        return WCSession.default.activationState == .activated && WCSession.default.isReachable
+    }
+
     func dictation(_ packet: DictationPacket) async throws -> DictationUpdate {
-        guard WCSession.default.activationState == .activated, WCSession.default.isReachable else {
+        guard await waitForReachablePhone() else {
             throw WalkError(message: "Open Walk on the paired iPhone and try dictating again.")
         }
         let data = try JSONEncoder().encode(packet)
@@ -120,8 +155,34 @@ final class Link: NSObject, WCSessionDelegate, @unchecked Sendable {
 
     func request(_ packet: [String: String]) async throws -> Data {
         #if os(watchOS)
-        guard WCSession.default.activationState == .activated, WCSession.default.isReachable else {
-            throw WalkError(message: "Open Walk on the paired iPhone, then refresh.")
+        // Prefer direct pinned-TLS Watch-to-Mac Wi-Fi when paired; fall back to iPhone relay if unreachable.
+        if WatchDirectAPI.current != nil {
+            switch packet["action"] {
+            case "watchInbox":
+                if let snapshot = try? await WatchDirectAPI.watchInbox(),
+                   let data = try? JSONEncoder().encode(snapshot) {
+                    return data
+                }
+            case "read":
+                if let id = packet["id"], let offset = Int(packet["offset"] ?? "0"),
+                   let page = try? await WatchDirectAPI.readPage(id: id, offset: offset),
+                   let data = try? JSONEncoder().encode(page) {
+                    return data
+                }
+            case "reply":
+                if let messageID = packet["message_id"],
+                   let sessionID = packet["session_id"],
+                   let text = packet["text"],
+                   let requestID = packet["request_id"],
+                   (try? await WatchDirectAPI.sendReply(messageID: messageID, sessionID: sessionID, text: text, requestID: requestID)) != nil {
+                    return Data("{\"status\":\"accepted\"}".utf8)
+                }
+            default:
+                break
+            }
+        }
+        guard await waitForReachablePhone() else {
+            throw WalkError(message: "Couldn’t reach your Mac on Wi-Fi or the paired iPhone.")
         }
         return try await withCheckedThrowingContinuation { continuation in
             WCSession.default.sendMessage(packet, replyHandler: { response in

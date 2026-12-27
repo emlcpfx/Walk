@@ -7,7 +7,7 @@ struct Answer: Codable, Hashable, Identifiable, Sendable {
     var listenedAt: Double? = nil
 }
 
-struct Page: Decodable, Sendable {
+struct Page: Codable, Sendable {
     let body: String
     let next: Int
 }

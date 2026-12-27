@@ -14,6 +14,7 @@ import WatchKit
         var drafts: [String: String]? = nil
         var failedErrors: [String: String]? = nil
         var answersBySession: [String: Answer]? = nil
+        var cachedAnswers: [Answer]? = nil
     }
 
     private var saved: Saved
@@ -64,6 +65,7 @@ import WatchKit
             saved = Saved()
         }
         super.init()
+        answers = saved.cachedAnswers ?? []
         advancing = !saved.ready.isEmpty
         UNUserNotificationCenter.current().delegate = self
     }
@@ -197,6 +199,8 @@ import WatchKit
             let snapshot = try JSONDecoder().decode(WatchInboxSnapshot.self, from: result)
             try Task.checkCancellation()
             answers = snapshot.answers
+            saved.cachedAnswers = snapshot.answers
+            save()
             error = nil
             await receiveInbox(snapshot, resetIfNeeded: true)
             for pending in saved.pending {
@@ -208,7 +212,11 @@ import WatchKit
                 await receive(try JSONDecoder().decode(WatchReplyUpdate.self, from: data))
             }
         } catch {
-            if !Task.isCancelled { self.error = error.localizedDescription }
+            if !Task.isCancelled {
+                self.error = answers.isEmpty
+                    ? error.localizedDescription
+                    : "Offline — showing saved replies. " + error.localizedDescription
+            }
         }
     }
 

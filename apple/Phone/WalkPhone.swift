@@ -176,6 +176,7 @@ import SwiftUI
                 ) { pair in
                     Button("Pair", role: .destructive) {
                         MacPairing.acceptPendingImport(pair)
+                        Link.shared.pushMacPairingIfAvailable()
                         pendingMacPairing = nil
                         feed.resetForBridgeSwitch()
                     }

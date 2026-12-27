@@ -57,6 +57,7 @@ targets:
         CFBundleDisplayName: Walk
         WKApplication: true
         WKCompanionAppBundleIdentifier: $(WALK_BUNDLE_ID)
+        NSLocalNetworkUsageDescription: Connect to your Walk Mac bridge on local Wi-Fi.
         NSMicrophoneUsageDescription: Dictate a Walk reply and send it by saying “send reply”.
         UIBackgroundModes:
           - audio

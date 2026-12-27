@@ -571,6 +571,10 @@ import WatchKit
 
     #if os(watchOS)
     private static func download(_ id: String) async throws -> Data {
+        if WatchDirectAPI.current != nil,
+           let directAudio = try? await WatchDirectAPI.kokoroAudio(id: id) {
+            return directAudio
+        }
         let token = UUID().uuidString
         let deadline = ContinuousClock.now + .seconds(150)
         var audio = Data()
