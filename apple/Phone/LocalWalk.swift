@@ -133,7 +133,7 @@ enum WalkRoute: String, Identifiable {
 
 struct LocalWalkView: View {
     @State private var walk = LocalWalk.shared
-    @State private var speaker = AnswerSpeaker()
+    private var speaker = AnswerSpeaker.shared
     @State private var voice = PhoneVoiceCapture()
     @State private var draft = ""
     @State private var error = ""

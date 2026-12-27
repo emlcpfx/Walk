@@ -70,7 +70,7 @@ struct ConversationHistory: View {
     @State private var more = false
     @State private var status = ""
     @State private var isBlocked = false
-    @State private var speaker = AnswerSpeaker()
+    private var speaker = AnswerSpeaker.shared
     @State private var voice = PhoneVoiceCapture()
     @Environment(\.scenePhase) private var scenePhase
     @AccessibilityFocusState private var focusedStatus: Bool

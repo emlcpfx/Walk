@@ -154,12 +154,14 @@ final class Link: NSObject, WCSessionDelegate {
 
 #if os(iOS)
 struct Inbox: View {
+    var isCoveredBySheet = false
     @State private var answers: [Answer] = []
     @State private var seenIDs: Set<String> = []
     @State private var hasLoadedOnce = false
+    @State private var isVisible = false
     @State private var status = ""
     @State private var loading = false
-    @State private var speaker = AnswerSpeaker()
+    private var speaker = AnswerSpeaker.shared
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
@@ -229,7 +231,8 @@ struct Inbox: View {
                 catch { return }
             }
         }
-        .onDisappear { speaker.stop() }
+        .onAppear { isVisible = true }
+        .onDisappear { isVisible = false }
     }
 
     @MainActor func refresh() async {
@@ -245,7 +248,7 @@ struct Inbox: View {
                 seenIDs = incomingIDs
             } else if let newest = latest.first(where: { !seenIDs.contains($0.id) }) {
                 seenIDs.formUnion(incomingIDs)
-                if !WatchPresence.shared.isActiveOnWrist && scenePhase == .active {
+                if isVisible && !isCoveredBySheet && !WatchPresence.shared.isActiveOnWrist && scenePhase == .active {
                     let fullText = (try? await PhoneAPI.fullAnswerText(newest.id, on: desktop)) ?? newest.body
                     speaker.play(newest.id, text: fullText, desktop: desktop, automatic: true)
                 }
@@ -260,10 +263,12 @@ struct Inbox: View {
 #endif
 
 @MainActor @Observable final class AnswerSpeaker: NSObject, AVAudioPlayerDelegate {
+    static let shared = AnswerSpeaker()
     private var load: Task<Void, Never>?
     private var player: AVAudioPlayer?
     private nonisolated(unsafe) var routeObserver: NSObjectProtocol?
     private var cache: [(id: String, data: Data)] = []
+    private var autoplayedOrder: [String] = []
     private(set) var selectedID: String?
     private(set) var isAutomatic = false
     var isPreparing: Bool { load != nil }
@@ -323,7 +328,12 @@ struct Inbox: View {
     }
 
     func play(_ id: String, text: String, desktop: URL, automatic: Bool = false) {
-        if automatic && WatchPresence.shared.isActiveOnWrist { return }
+        if automatic {
+            if WatchPresence.shared.isActiveOnWrist { return }
+            guard !autoplayedOrder.contains(id) else { return }
+            autoplayedOrder.append(id)
+            if autoplayedOrder.count > 64 { autoplayedOrder.removeFirst(autoplayedOrder.count - 64) }
+        }
         let bridge = PhoneAPI.speechBridge(for: desktop)
         start(id: id, automatic: automatic) { try await PhoneAPI.kokoroAudio(text, on: bridge) }
     }

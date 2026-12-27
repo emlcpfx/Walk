@@ -380,16 +380,19 @@ private actor WatchSpeechRelay {
                     }.pickerStyle(.segmented).padding(.horizontal)
                     HStack {
                         Button("Ask Walk", systemImage: "waveform") {
+                            AnswerSpeaker.shared.stop()
                             sheet = .walk
                         }.buttonStyle(.borderedProminent)
                         Button("Conversations", systemImage: "bubble.left.and.bubble.right") {
+                            AnswerSpeaker.shared.stop()
                             sheet = .conversations
                         }.buttonStyle(.bordered).disabled((editingBridge || editingPassword) && !useMac)
                         Button("New project chat", systemImage: "square.and.pencil") {
+                            AnswerSpeaker.shared.stop()
                             sheet = .project
                         }.labelStyle(.iconOnly).buttonStyle(.bordered).disabled((editingBridge || editingPassword) && !useMac)
                     }
-                    Inbox().id(refreshID)
+                    Inbox(isCoveredBySheet: sheet != nil).id(refreshID)
                 }
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active {
