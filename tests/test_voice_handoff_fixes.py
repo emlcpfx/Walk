@@ -1,0 +1,178 @@
+"""Unit tests for Kokoro silence trimming, speech formatting, and Codex writer preflight/retry."""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import sys
+import types
+import uuid
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from walk_bridge.controllers.base import ControllerError
+from walk_bridge.server import create_app
+
+
+def _load_trim_fn():
+    """Import _trim_and_join_chunks from kokoro_worker without requiring torch/kokoro."""
+    fake_kokoro = types.ModuleType("kokoro")
+    fake_kokoro.KPipeline = object  # type: ignore[attr-defined]
+    fake_sf = types.ModuleType("soundfile")
+    fake_sf.write = lambda *a, **kw: None  # type: ignore[attr-defined]
+
+    saved = {k: sys.modules.get(k) for k in ("kokoro", "soundfile")}
+    sys.modules["kokoro"] = fake_kokoro
+    sys.modules["soundfile"] = fake_sf
+    try:
+        worker_path = Path(__file__).resolve().parent.parent / "walk_bridge" / "kokoro_worker.py"
+        spec = importlib.util.spec_from_file_location("kokoro_worker_test", worker_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod._trim_and_join_chunks
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+
+
+def test_kokoro_trim_and_join_removes_long_paragraph_gaps():
+    np = pytest.importorskip("numpy")
+    trim_and_join = _load_trim_fn()
+    sr = 24000
+    # Simulate two Kokoro chunks each with 360ms lead silence, 300ms speech, and 560ms trail silence.
+    tone = np.full(int(0.30 * sr), 0.2, dtype=np.float32)
+    chunk1 = np.concatenate([np.zeros(int(0.36 * sr), dtype=np.float32), tone, np.zeros(int(0.56 * sr), dtype=np.float32)])
+    chunk2 = np.concatenate([np.zeros(int(0.36 * sr), dtype=np.float32), tone, np.zeros(int(0.56 * sr), dtype=np.float32)])
+
+    joined = trim_and_join([chunk1, chunk2], sample_rate=sr)
+    voiced = np.where(np.abs(joined) > 0.004)[0]
+    assert voiced.size > 0
+    # Gap between end of first voiced tone and start of second voiced tone: 60ms trail + 140ms inter + 40ms lead = 240ms.
+    silent = np.abs(joined[voiced[0]:voiced[-1] + 1]) <= 0.004
+    max_gap_samples = 0
+    cur = 0
+    for s in silent:
+        if s:
+            cur += 1
+            if cur > max_gap_samples:
+                max_gap_samples = cur
+        else:
+            cur = 0
+    max_gap_ms = max_gap_samples / (sr / 1000.0)
+    assert 200 <= max_gap_ms <= 280, f"Expected ~240ms gap, got {max_gap_ms:.1f}ms"
+
+
+def test_wrist_speech_preserves_paragraphs_and_surfaces_503(isolated_config, monkeypatch):
+    cfg = replace(isolated_config, mobile_only=True)
+    app = create_app(cfg, mobile_password="test")
+    captured = []
+
+    def fake_synth(text):
+        captured.append(text)
+        out = cfg.audio_cache_dir / "fake.mp3"
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"ID3fake")
+        return out
+
+    monkeypatch.setattr(app.state.router.tts, "synthesize_mp3", fake_synth)
+    with TestClient(app) as c:
+        c.auth = ("walk", "test")
+        res = c.post(
+            "/api/wrist/speech",
+            json={"text": "# Heading\n\nFirst paragraph.\n\n- Bullet item"},
+        )
+        assert res.status_code == 200
+        assert res.headers["content-type"].startswith("audio/mpeg")
+        assert captured == ["Heading.\nFirst paragraph.\nBullet item."]
+
+        def fail_synth(_text):
+            raise RuntimeError("kokoro offline")
+
+        monkeypatch.setattr(app.state.router.tts, "synthesize_mp3", fail_synth)
+        err = c.post("/api/wrist/speech", json={"text": "Hello"})
+        assert err.status_code == 503
+        assert "Kokoro" in err.json()["detail"]
+
+
+def test_wrist_reply_preflight_writer_lock_and_idempotent_retry(isolated_config, monkeypatch):
+    cfg = replace(isolated_config, mobile_only=True)
+    app = create_app(cfg, mobile_password="test")
+    codex = app.state.router.direct.app_server
+    tid = str(uuid.uuid4())
+    rid = str(uuid.uuid4())
+    turns = [dict(id="1", status="completed", items=[
+        dict(type="agentMessage", phase="final_answer", text="hello")
+    ])]
+    monkeypatch.setattr(codex, "list_desktop_threads", lambda: [
+        dict(id=tid, name="Test", cwd=str(cfg.default_cwd))
+    ])
+    monkeypatch.setattr(codex, "get_history", lambda t: turns)
+    writer = app.state.router.direct._controller_for("walk-app-server", tid)
+
+    locked = {"value": True}
+    submitted = []
+
+    def fake_resume(t, cwd=None, model=None):
+        if locked["value"]:
+            raise ControllerError(f"Codex RPC error (-32600) in thread/resume: thread {t} already has an active writer")
+        return SimpleNamespace(external_session_id=t, state="idle")
+
+    def fake_submit(t, prompt, **kw):
+        fake_resume(t, cwd=kw.get("cwd"), model=kw.get("model"))
+        submitted.append((t, prompt, kw.get("client_user_message_id")))
+        turns.append(dict(id="2", items=[dict(type="agentMessage", phase="final_answer", text="world")]))
+        return SimpleNamespace(external_session_id=t, status="completed")
+
+    monkeypatch.setattr(writer, "resume_session", fake_resume)
+    monkeypatch.setattr(writer, "submit_turn", fake_submit)
+
+    with TestClient(app) as c:
+        c.auth = ("walk", "test")
+        opened = c.get(f"/api/desktop/codex/{tid}").json()
+        sid = opened["session"]
+        msg_id = c.get("/api/wrist").json()[0]["id"]
+
+        # When Codex Desktop holds the writer lock, /api/wrist rejects immediately with 409 (never fake 202).
+        body = {"session_id": sid, "message_id": msg_id, "text": "Blue lantern check.", "request_id": rid}
+        r_locked = c.post("/api/wrist", json=body)
+        assert r_locked.status_code == 409
+        assert "Codex desktop app" in r_locked.json()["detail"]
+        assert submitted == []
+
+        # Also verify Desktop.turn cleans up 'started' row if writer lock fails before dispatch.
+        r_turn = c.post("/api/desktop/turn", json={"provider": "codex", "thread": tid, "prompt": "Blue lantern check.", "request_id": rid})
+        assert r_turn.status_code in (409, 502)
+
+        # Once unlocked, the exact same request_id succeeds cleanly.
+        locked["value"] = False
+        r_ok = c.post("/api/wrist", json=body)
+        assert r_ok.status_code == 202
+        # Immediate duplicate retry returns idempotent 202 without double-sending.
+        r_dup = c.post("/api/wrist", json=body)
+        assert r_dup.status_code == 202
+        assert r_dup.json().get("duplicate") is True
+
+    assert len(submitted) == 1
+    assert submitted[0] == (tid, "Blue lantern check.", rid)
+
+
+def test_mobile_history_includes_failed_error_field(isolated_config):
+    cfg = replace(isolated_config, mobile_only=True)
+    app = create_app(cfg, mobile_password="test")
+    sess = app.state.router.store.db.create_session(
+        provider="codex", source="bridge", title="T", external_session_id=str(uuid.uuid4()), control_method="walk-app-server"
+    )
+    with TestClient(app) as c:
+        c.auth = ("walk", "test")
+        hist = c.get(f"/api/mobile/history/{sess['id']}").json()
+        assert "failed_request_id" in hist
+        assert "failed_error" in hist
+        assert hist["failed_error"] is None

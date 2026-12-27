@@ -11,7 +11,7 @@ from .server import create_app
 
 def main():
     home = Path.home()
-    root = home / "Library/Application Support/WalkLocal"
+    root = Path(os.getenv("WALK_MAC_ROOT", home / "Library/Application Support/WalkLocal")).expanduser()
     cfg = BridgeConfig(mobile_only=True, data_dir=root / "mobile",
                        kokoro_python=Path(os.getenv("WALK_KOKORO_PYTHON", root / "kokoro-venv/bin/python")),
                        workspaces_root=Path(os.getenv("WALK_WORKSPACES_ROOT", home / "Developer")))

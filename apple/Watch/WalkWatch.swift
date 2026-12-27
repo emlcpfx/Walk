@@ -8,17 +8,25 @@ import WatchConnectivity
     init() {
         _ = WatchReplyQueue.shared
         _ = Link.shared
+        WristWalkShortcuts.updateAppShortcutParameters()
     }
 
     var body: some Scene {
         WindowGroup {
             NavigationStack(path: $queue.path) {
                 List {
-                    if let error = queue.error { Text(error).font(.caption) }
+                    if let error = queue.error {
+                        Text(error).font(.caption).foregroundStyle(.orange)
+                    }
+                    if let warning = queue.notificationWarning {
+                        Text(warning).font(.caption2).foregroundStyle(.secondary)
+                    }
                     if !queue.ready.isEmpty {
                         Section("Queue") {
                             Button("Play next (\(queue.ready.count))", systemImage: "play.fill", action: queue.openQueue)
                             ForEach(queue.ready) { answer in answerLink(answer) }
+                            Button("Clear queue", role: .destructive, action: queue.clearQueue)
+                                .font(.caption)
                         }
                     }
                     Section("Answers") {
@@ -57,7 +65,9 @@ import WatchConnectivity
     }
 
     private func answerLink(_ answer: Answer) -> some View {
-        NavigationLink(value: answer) {
+        Button {
+            queue.openAnswer(answer)
+        } label: {
             VStack(alignment: .leading, spacing: 4) {
                 Text(answer.title).font(.caption).foregroundStyle(.cyan)
                 Text(answer.body).lineLimit(3)

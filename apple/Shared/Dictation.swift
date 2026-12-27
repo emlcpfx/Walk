@@ -16,10 +16,16 @@ struct DictationUpdate: Codable {
 enum ReplyCommand {
     static func strip(from transcript: String) -> String? {
         guard let command = transcript.range(
-            of: #"(?<!\S)send\s+reply[\s.!?,…]*$"#,
+            of: #"\bsend\s+reply\b[\s.!?,;:"'”’…—–-]*$"#,
             options: [.regularExpression, .caseInsensitive]
         ) else { return nil }
-        return transcript[..<command.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+        var body = transcript[..<command.lowerBound]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        while let last = body.last, ",;:—–-".contains(last) {
+            body.removeLast()
+            body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return body
     }
 }
 

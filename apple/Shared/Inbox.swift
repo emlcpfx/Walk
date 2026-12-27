@@ -16,12 +16,34 @@ struct WatchReplyUpdate: Codable {
     let desktop: String
     var answer: Answer? = nil
     var failed = false
+    var error: String? = nil
 }
 struct WatchInboxSnapshot: Codable { let desktop: String; let answers: [Answer] }
 struct WalkError: LocalizedError {
     let message: String
     var errorDescription: String? { message }
 }
+
+#if os(iOS)
+@MainActor @Observable final class WatchPresence {
+    static let shared = WatchPresence()
+    private var activeUntil: ContinuousClock.Instant?
+    var onWristBecameActive: (() -> Void)?
+
+    var isActiveOnWrist: Bool {
+        activeUntil.map { ContinuousClock.now < $0 } ?? false
+    }
+
+    func noteActivity(active: Bool = true) {
+        if active {
+            activeUntil = ContinuousClock.now + .seconds(12)
+            onWristBecameActive?()
+        } else {
+            activeUntil = nil
+        }
+    }
+}
+#endif
 
 final class Link: NSObject, WCSessionDelegate {
     static let shared = Link()
@@ -39,6 +61,7 @@ final class Link: NSObject, WCSessionDelegate {
     func session(_ session: WCSession, didReceiveMessageData messageData: Data,
                  replyHandler: @escaping (Data) -> Void) {
         Task {
+            await MainActor.run { WatchPresence.shared.noteActivity(active: true) }
             let update = await PhoneDictation.shared.handle(messageData)
             replyHandler((try? JSONEncoder().encode(update)) ?? Data())
         }
@@ -47,6 +70,17 @@ final class Link: NSObject, WCSessionDelegate {
                  replyHandler: @escaping ([String: Any]) -> Void) {
         guard let packet = message as? [String:String] else {
             replyHandler(["error":"Invalid request"]); return
+        }
+        let action = packet["action"]
+        if action == "watchPresence" {
+            let active = packet["active"] != "0"
+            Task { @MainActor in WatchPresence.shared.noteActivity(active: active) }
+            replyHandler(["data": Data("{}".utf8)])
+            return
+        }
+        if action == "watchInbox" || action == "watchReplyStatus" || action == "speech"
+            || (action == "reply" && packet["watch_delivery"] == "1") {
+            Task { @MainActor in WatchPresence.shared.noteActivity(active: true) }
         }
         Task {
             do {
@@ -59,13 +93,33 @@ final class Link: NSObject, WCSessionDelegate {
 
     #if os(watchOS)
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
-        if let data = userInfo["walkReply"] as? Data,
+        handleIncomingPush(userInfo)
+    }
+
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
+        handleIncomingPush(message)
+    }
+
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any],
+                 replyHandler: @escaping ([String: Any]) -> Void) {
+        handleIncomingPush(message)
+        replyHandler(["ok": true])
+    }
+
+    private func handleIncomingPush(_ payload: [String: Any]) {
+        if let data = payload["walkReply"] as? Data,
            let update = try? JSONDecoder().decode(WatchReplyUpdate.self, from: data) {
             Task { @MainActor in await WatchReplyQueue.shared.receive(update) }
-        } else if let data = userInfo["walkInbox"] as? Data,
+        } else if let data = payload["walkInbox"] as? Data,
                   let snapshot = try? JSONDecoder().decode(WatchInboxSnapshot.self, from: data) {
             Task { @MainActor in await WatchReplyQueue.shared.receiveInbox(snapshot) }
         }
+    }
+
+    func reportPresence(active: Bool) {
+        guard WCSession.default.activationState == .activated, WCSession.default.isReachable else { return }
+        WCSession.default.sendMessage(["action": "watchPresence", "active": active ? "1" : "0"],
+                                      replyHandler: nil, errorHandler: nil)
     }
 
     func dictation(_ packet: DictationPacket) async throws -> DictationUpdate {
@@ -98,21 +152,55 @@ final class Link: NSObject, WCSessionDelegate {
     }
 }
 
+#if os(iOS)
 struct Inbox: View {
     @State private var answers: [Answer] = []
+    @State private var seenIDs: Set<String> = []
+    @State private var hasLoadedOnce = false
     @State private var status = ""
     @State private var loading = false
+    @State private var speaker = AnswerSpeaker()
+    @Environment(\.scenePhase) private var scenePhase
+
     var body: some View {
         List {
+            if let playingID = speaker.selectedID,
+               let current = answers.first(where: { $0.id == playingID }),
+               (speaker.isPreparing || speaker.isPlaying || speaker.isPaused || speaker.error != nil) {
+                Section {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Image(systemName: speaker.error != nil ? "exclamationmark.triangle.fill" : (speaker.isPlaying ? "waveform" : (speaker.isPaused ? "pause.circle" : "clock")))
+                                .foregroundStyle(speaker.error != nil ? .orange : .accentColor)
+                            Text(speaker.error != nil ? "Audio blocked" : (speaker.isPreparing ? "Preparing Kokoro audio…" : (speaker.isPlaying ? "Playing latest reply" : "Reply paused")))
+                                .font(.footnote.weight(.semibold))
+                        }
+                        Text(current.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                        if let error = speaker.error {
+                            Text(error).font(.caption).foregroundStyle(.secondary)
+                        }
+                        HStack {
+                            Button(speaker.buttonTitle(for: current.id), systemImage: speaker.buttonIcon(for: current.id)) {
+                                speaker.toggle(current.id, text: current.body, desktop: PhoneAPI.base)
+                            }.font(.footnote)
+                            Button("Replay", systemImage: "arrow.counterclockwise") {
+                                speaker.replay(current.id, text: current.body, desktop: PhoneAPI.base)
+                            }.font(.footnote)
+                            Spacer()
+                            NavigationLink("Open") {
+                                ConversationHistory(session: current.session, replyTo: current, title: current.title, autoplayOnOpen: false)
+                            }.font(.footnote)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
             if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
             if answers.isEmpty && !loading && status.isEmpty { Text("No answers yet. Start a new conversation on iPhone.") }
             ForEach(answers) { answer in
                 NavigationLink {
-                    #if os(iOS)
-                    ConversationHistory(session: answer.session, replyTo: answer, title: answer.title)
-                    #else
-                    Detail(answer: answer, queue: .shared)
-                    #endif
+                    ConversationHistory(session: answer.session, replyTo: answer, title: answer.title,
+                                        autoplayOnOpen: speaker.selectedID != answer.id)
                 } label: {
                     VStack(alignment:.leading, spacing:4) {
                         Text(answer.title).font(.caption).foregroundStyle(.cyan)
@@ -120,6 +208,9 @@ struct Inbox: View {
                         Text(String(answer.date.prefix(16))).font(.caption2).foregroundStyle(.secondary)
                     }
                 }
+                .simultaneousGesture(TapGesture().onEnded {
+                    if speaker.selectedID != answer.id { speaker.stop() }
+                })
             }
             Button("Refresh") { Task { await refresh() } }.disabled(loading)
         }
@@ -130,119 +221,294 @@ struct Inbox: View {
                 .disabled(loading)
             }
         }
-        .task { await refresh() }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                await refresh()
+                do { try await Task.sleep(for: .seconds(4)) }
+                catch { return }
+            }
+        }
+        .onDisappear { speaker.stop() }
     }
+
     @MainActor func refresh() async {
-        loading=true; defer { loading=false }
+        guard !loading else { return }
+        loading = true; defer { loading = false }
         do {
+            let desktop = PhoneAPI.base
             let data = try await Link.shared.request(["action":"inbox"])
-            answers = try JSONDecoder().decode([Answer].self,from:data)
-            status=""
-        } catch { status=error.localizedDescription }
+            let latest = try JSONDecoder().decode([Answer].self, from: data)
+            let incomingIDs = Set(latest.map(\.id))
+            if !hasLoadedOnce {
+                hasLoadedOnce = true
+                seenIDs = incomingIDs
+            } else if let newest = latest.first(where: { !seenIDs.contains($0.id) }) {
+                seenIDs.formUnion(incomingIDs)
+                if !WatchPresence.shared.isActiveOnWrist && scenePhase == .active {
+                    let fullText = (try? await PhoneAPI.fullAnswerText(newest.id, on: desktop)) ?? newest.body
+                    speaker.play(newest.id, text: fullText, desktop: desktop, automatic: true)
+                }
+            } else {
+                seenIDs.formUnion(incomingIDs)
+            }
+            answers = latest
+            status = ""
+        } catch { status = error.localizedDescription }
     }
 }
+#endif
 
-#if os(iOS)
-@MainActor final class AnswerSpeaker: NSObject, AVSpeechSynthesizerDelegate {
-    private let voice = AVSpeechSynthesizer()
-    private var current: AVSpeechUtterance?
+@MainActor @Observable final class AnswerSpeaker: NSObject, AVAudioPlayerDelegate {
+    private var load: Task<Void, Never>?
+    private var player: AVAudioPlayer?
+    private nonisolated(unsafe) var routeObserver: NSObjectProtocol?
+    private var cache: [(id: String, data: Data)] = []
+    private(set) var selectedID: String?
+    private(set) var isAutomatic = false
+    var isPreparing: Bool { load != nil }
+    private(set) var isPlaying = false
+    private(set) var isPaused = false
+    private(set) var activeRoute = ""
+    private(set) var error: String?
 
     override init() {
         super.init()
-        voice.usesApplicationAudioSession = true
-        voice.delegate = self
+        routeObserver = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.updateActiveRoute() }
+        }
+        #if os(iOS)
+        WatchPresence.shared.onWristBecameActive = { [weak self] in
+            Task { @MainActor in
+                guard let self, self.isAutomatic, (self.isPreparing || self.isPlaying) else { return }
+                self.stop()
+            }
+        }
+        #endif
+        updateActiveRoute()
     }
 
-    func toggle(_ text: String) throws {
-        if current != nil { stop(); return }
-        let audio = AVAudioSession.sharedInstance()
-        // Media playback uses the loudspeaker locally and honors selected
-        // headphones, Bluetooth and AirPlay without forcing an output override.
-        try audio.setCategory(.playback, mode: .spokenAudio)
-        try audio.setActive(true)
-        let utterance = AVSpeechUtterance(string: text)
-        current = utterance
-        voice.speak(utterance)
+    deinit {
+        if let routeObserver { NotificationCenter.default.removeObserver(routeObserver) }
     }
 
-    func stop() {
-        guard let utterance = current else { return }
-        voice.stopSpeaking(at: .immediate)
-        finish(ObjectIdentifier(utterance))
+    func buttonTitle(for id: String) -> String {
+        guard selectedID == id else { return "Listen" }
+        if isPreparing { return "Cancel audio" }
+        if isPlaying { return "Pause" }
+        if isPaused { return "Resume" }
+        return "Listen"
     }
 
-    private func finish(_ id: ObjectIdentifier) {
-        guard current.map(ObjectIdentifier.init) == id else { return }
-        current = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    func buttonIcon(for id: String) -> String {
+        guard selectedID == id else { return "speaker.wave.2" }
+        if isPreparing { return "xmark.circle" }
+        if isPlaying { return "pause.fill" }
+        if isPaused { return "play.fill" }
+        return "speaker.wave.2"
     }
 
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
-        let id = ObjectIdentifier(utterance)
-        Task { @MainActor in self.finish(id) }
+    #if os(iOS)
+    func toggle(_ id: String, text: String, desktop: URL) {
+        if selectedID == id {
+            if isPreparing { stop(); return }
+            if isPlaying { pause(); return }
+            if isPaused { Task { await resumeAsync() }; return }
+        }
+        play(id, text: text, desktop: desktop, automatic: false)
     }
 
-    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) {
-        let id = ObjectIdentifier(utterance)
-        Task { @MainActor in self.finish(id) }
+    func play(_ id: String, text: String, desktop: URL, automatic: Bool = false) {
+        if automatic && WatchPresence.shared.isActiveOnWrist { return }
+        let bridge = PhoneAPI.speechBridge(for: desktop)
+        start(id: id, automatic: automatic) { try await PhoneAPI.kokoroAudio(text, on: bridge) }
     }
-}
-#else
-@MainActor @Observable final class WatchAnswerSpeaker: NSObject, AVAudioPlayerDelegate {
-    private var load: Task<Void, Never>?
-    private var player: AVAudioPlayer?
-    var isPreparing: Bool { load != nil }
-    private(set) var error: String?
 
+    func replay(_ id: String, text: String, desktop: URL) {
+        if selectedID == id, let player {
+            player.currentTime = 0
+            Task { await resumeAsync() }
+            return
+        }
+        play(id, text: text, desktop: desktop, automatic: false)
+    }
+    #else
     func toggle(_ answerID: String) {
-        if load != nil || player != nil { stop(); return }
-        play(answerID)
+        if selectedID == answerID {
+            if isPreparing { stop(); return }
+            if isPlaying { pause(); return }
+            if isPaused { Task { await resumeAsync() }; return }
+        }
+        play(answerID, automatic: false)
     }
 
-    func play(_ answerID: String) {
+    func play(_ answerID: String, automatic: Bool = false) {
+        start(id: answerID, automatic: automatic) { try await Self.download(answerID) }
+    }
+
+    func replay(_ answerID: String) {
+        if selectedID == answerID, let player {
+            player.currentTime = 0
+            Task { await resumeAsync() }
+            return
+        }
+        play(answerID, automatic: false)
+    }
+    #endif
+
+    private func cachedData(for id: String) -> Data? {
+        cache.first(where: { $0.id == id })?.data
+    }
+
+    private func storeCache(id: String, data: Data) {
+        cache.removeAll { $0.id == id }
+        cache.append((id: id, data: data))
+        if cache.count > 6 { cache.removeFirst(cache.count - 6) }
+    }
+
+    private func start(id: String, automatic: Bool, loadAudio: @escaping () async throws -> Data) {
         stop()
+        selectedID = id
+        isAutomatic = automatic
         error = nil
         load = Task {
             do {
-                let data = try await Self.download(answerID)
+                #if os(iOS)
+                if automatic && WatchPresence.shared.isActiveOnWrist {
+                    stop()
+                    return
+                }
+                #endif
+                let data: Data
+                if let cached = cachedData(for: id) {
+                    data = cached
+                } else {
+                    data = try await loadAudio()
+                    storeCache(id: id, data: data)
+                }
                 try Task.checkCancellation()
+                #if os(iOS)
+                if automatic && WatchPresence.shared.isActiveOnWrist {
+                    stop()
+                    return
+                }
+                #endif
                 load = nil
                 let player = try AVAudioPlayer(data: data)
                 player.delegate = self
-                let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playback, mode: .default, policy: .default)
-                try session.setActive(true)
+                player.prepareToPlay()
+                try await activateAudioSession()
+                try Task.checkCancellation()
                 self.player = player
+                updateActiveRoute()
                 guard player.play() else {
                     stop()
-                    throw WalkError(message: "Unable to play the speech audio.")
+                    throw WalkError(message: "Unable to play the Kokoro speech audio.")
                 }
+                isPlaying = true
+                isPaused = false
             } catch {
                 guard !Task.isCancelled else { return }
                 load = nil
-                self.error = error.localizedDescription
+                isPlaying = false
+                isPaused = false
+                let raw = error.localizedDescription
+                self.error = raw.localizedCaseInsensitiveContains("kokoro")
+                    ? raw
+                    : "Kokoro unavailable: \(raw)"
             }
+        }
+    }
+
+    func pause() {
+        if load != nil {
+            stop()
+            return
+        }
+        guard let player, isPlaying else { return }
+        player.pause()
+        isPlaying = false
+        isPaused = true
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+
+    func resumeAsync() async {
+        guard let player else { return }
+        error = nil
+        do {
+            try await activateAudioSession()
+            updateActiveRoute()
+            guard player.play() else {
+                throw WalkError(message: "Unable to resume Kokoro audio.")
+            }
+            isPlaying = true
+            isPaused = false
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
     func stop() {
         load?.cancel()
         load = nil
+        isPlaying = false
+        isPaused = false
+        isAutomatic = false
         guard let player else { return }
         self.player = nil
         player.stop()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
+    private func activateAudioSession() async throws {
+        let session = AVAudioSession.sharedInstance()
+        #if os(iOS)
+        try session.setCategory(.playback, mode: .spokenAudio)
+        try session.setActive(true)
+        #else
+        try session.setCategory(.playback, mode: .spokenAudio, policy: .longFormAudio, options: [])
+        do {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                session.activate(options: []) { activated, error in
+                    if activated && error == nil {
+                        continuation.resume()
+                    } else {
+                        continuation.resume(throwing: error ?? WalkError(message: "No audio output route is available on Watch."))
+                    }
+                }
+            }
+        } catch {
+            // Fall back to default watchOS route policy when no external Bluetooth device is active
+            // so the built-in speaker can still play where supported.
+            try session.setCategory(.playback, mode: .spokenAudio, policy: .default, options: [])
+            try session.setActive(true)
+        }
+        #endif
+    }
+
+    private func updateActiveRoute() {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        activeRoute = outputs.map(\.portName).filter { !$0.isEmpty }.joined(separator: ", ")
+    }
+
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         let id = ObjectIdentifier(player)
         Task { @MainActor in
             guard self.player.map(ObjectIdentifier.init) == id else { return }
-            self.stop()
-            if !flag { self.error = "Speech audio stopped before it finished." }
+            self.isPlaying = false
+            self.isPaused = false
+            self.isAutomatic = false
+            self.player = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            if !flag { self.error = "Kokoro speech audio stopped before it finished." }
         }
     }
 
+    #if os(watchOS)
     private static func download(_ id: String) async throws -> Data {
         let token = UUID().uuidString
         let deadline = ContinuousClock.now + .seconds(150)
@@ -260,7 +526,7 @@ struct Inbox: View {
             }
             guard !bytes.isEmpty, audio.count + bytes.count <= 10_000_000,
                   chunk.next == 0 || chunk.next == offset + bytes.count else {
-                throw WalkError(message: "Invalid speech audio.")
+                throw WalkError(message: "Invalid Kokoro speech audio.")
             }
             audio.append(bytes)
             if chunk.next == 0 { return audio }
@@ -268,8 +534,8 @@ struct Inbox: View {
         }
         throw WalkError(message: "Kokoro took too long to prepare the audio.")
     }
+    #endif
 }
-#endif
 
 #if os(watchOS)
 struct Detail: View {
@@ -277,7 +543,10 @@ struct Detail: View {
     let queue: WatchReplyQueue
     @State private var fullAnswer: String?
     @State private var draft = ""
+    @State private var lastDraftForRequest = ""
     @State private var status = ""
+    @State private var acceptedBanner = ""
+    @State private var failureBanner = ""
     @State private var sending = false
     @State private var requestID = UUID().uuidString
     @State private var showingTranscript = false
@@ -285,22 +554,49 @@ struct Detail: View {
     @State private var typing = false
     @State private var systemDictation = false
     @Environment(\.scenePhase) private var scenePhase
-    private var speaker: WatchAnswerSpeaker { queue.speaker }
+    private var speaker: AnswerSpeaker { queue.speaker }
+
+    private var activeFailure: String? {
+        if !failureBanner.isEmpty { return failureBanner }
+        return queue.failedError(in: answer.session)
+    }
+
     var body: some View {
         ScrollView {
             VStack(alignment:.leading, spacing:10) {
                 Text(answer.title).foregroundStyle(.cyan)
+
+                // Distinct state banner: Listening / Sending / Accepted / Failed
+                if dictation.isListening {
+                    Label(dictation.isRecording ? "Listening…" : "Starting mic…", systemImage: "waveform")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                } else if sending {
+                    HStack(spacing: 6) {
+                        ProgressView()
+                        Text("Sending reply…").font(.caption.weight(.semibold))
+                    }
+                } else if let failure = activeFailure {
+                    Label(failure, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .accessibilityAddTraits(.updatesFrequently)
+                } else if !acceptedBanner.isEmpty || queue.isWaiting(in: answer.session) {
+                    Label(queue.isWaiting(in: answer.session) ? "Accepted · Waiting for reply…" : acceptedBanner,
+                          systemImage: "checkmark.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.green)
+                }
+
                 if dictation.isListening {
                     Button("Stop listening", systemImage: "stop.circle", action: dictation.stop)
-                    if !dictation.isRecording {
-                        ProgressView("Starting dictation…")
-                    } else {
+                    if dictation.isRecording {
                         Text(dictation.transcript.isEmpty ? "Say a reply, then “send reply”. Or say “next” or “stop”." : dictation.transcript)
                             .font(.caption)
                     }
                 } else {
                     if let error = dictation.error {
-                        Text(error).font(.caption)
+                        Text(error).font(.caption).foregroundStyle(.orange)
                             .accessibilityAddTraits(.updatesFrequently)
                     }
                     Button("Dictate reply", systemImage: "mic", action: startLiveReply)
@@ -315,27 +611,41 @@ struct Detail: View {
                         TextField("Reply", text: $draft)
                             .disabled(sending)
                     }
-                    if !draft.isEmpty {
+                    if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         if !typing { Text(draft).font(.caption) }
-                        Button("Send reply") { Task { await send() } }
-                            .disabled(sending || queue.isWaiting(in: answer.session)
-                                      || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        Button(activeFailure != nil ? "Retry send" : "Send reply") { Task { await send() } }
+                            .disabled(sending || queue.isWaiting(in: answer.session))
                     }
                 }
-                if !status.isEmpty { Text(status).font(.caption) }
-                if queue.isWaiting(in: answer.session) { ProgressView("Waiting for a reply…") }
+                if !status.isEmpty { Text(status).font(.caption).foregroundStyle(.secondary) }
                 if queue.ready.count > 1 {
                     Text("\(queue.ready.count - 1) more in Queue").font(.caption).foregroundStyle(.secondary)
                 }
                 if queue.ready.first?.id == answer.id {
                     Button("Next in Queue") { queue.advance(after: answer) }.font(.caption)
                 }
-                if let error = speaker.error { Text(error).font(.caption) }
-                Button(speaker.isPreparing ? "Cancel audio" : "Listen / Stop", systemImage: "speaker.wave.2") {
-                    speaker.toggle(answer.id)
+                if let error = speaker.error {
+                    Text(error).font(.caption).foregroundStyle(.orange)
+                        .accessibilityAddTraits(.updatesFrequently)
                 }
-                    .disabled(fullAnswer?.isEmpty != false || dictation.isListening)
-                if fullAnswer == nil && status.isEmpty { ProgressView("Loading full answer…") }
+                if speaker.isPreparing {
+                    ProgressView("Preparing Kokoro audio…").font(.caption)
+                } else if speaker.selectedID == answer.id && !speaker.activeRoute.isEmpty && (speaker.isPlaying || speaker.isPaused) {
+                    Text("Output: \(speaker.activeRoute)")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                HStack {
+                    Button(speaker.buttonTitle(for: answer.id), systemImage: speaker.buttonIcon(for: answer.id)) {
+                        speaker.toggle(answer.id)
+                    }
+                    .disabled(dictation.isListening)
+                    Button("Replay", systemImage: "arrow.counterclockwise") {
+                        speaker.replay(answer.id)
+                    }
+                    .labelStyle(.iconOnly)
+                    .disabled(dictation.isListening)
+                }
                 Button(showingTranscript ? "Hide transcript" : "Read transcript", systemImage: "text.alignleft") {
                     showingTranscript.toggle()
                 }.font(.caption)
@@ -343,9 +653,23 @@ struct Detail: View {
                     Text(fullAnswer ?? answer.body).frame(maxWidth:.infinity,alignment:.leading)
                 }
             }.padding(.horizontal,6)
-        }.onDisappear {
+        }
+        .onAppear {
+            if draft.isEmpty, let savedDraft = queue.savedDraft(in: answer.session) {
+                draft = savedDraft
+                lastDraftForRequest = savedDraft
+            }
+        }
+        .onDisappear {
             dictation.interrupt()
             queue.setEditing(false)
+        }
+        .onChange(of: draft) { _, newValue in
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != lastDraftForRequest {
+                requestID = UUID().uuidString
+                lastDraftForRequest = trimmed
+            }
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .background { dictation.interrupt() }
@@ -373,13 +697,15 @@ struct Detail: View {
                 } while offset > 0 && !Task.isCancelled
                 guard !Task.isCancelled else { return }
                 fullAnswer = full
-            } catch { status="Preview only. " + error.localizedDescription }
+            } catch { status = "Preview only. " + error.localizedDescription }
         }
     }
 
     @MainActor private func startLiveReply() {
-        speaker.stop()
+        speaker.pause()
         status = ""
+        failureBanner = ""
+        acceptedBanner = ""
         dictation.start(onCommand: handle)
     }
 
@@ -388,7 +714,7 @@ struct Detail: View {
             status = "Dictation is unavailable. Try again."
             return
         }
-        speaker.stop()
+        speaker.pause()
         systemDictation = true
         controller.presentTextInputController(withSuggestions: nil, allowedInputMode: .plain) { results in
             systemDictation = false
@@ -423,6 +749,9 @@ struct Detail: View {
         case .next:
             draft = ""
             typing = false
+            failureBanner = ""
+            acceptedBanner = ""
+            queue.clearDraft(in: answer.session)
             queue.advance(after: answer)
             queue.setEditing(false)
             status = queue.ready.isEmpty ? "No more replies in Queue." : ""
@@ -433,23 +762,46 @@ struct Detail: View {
     }
 
     @MainActor func send() async {
-        guard !sending, !queue.isWaiting(in: answer.session),
-              !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        sending=true; defer { sending=false }
-        let pending = WatchReplyUpdate(requestID: requestID, sessionID: answer.session, desktop: queue.desktop)
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sending, !queue.isWaiting(in: answer.session), !trimmed.isEmpty else { return }
+        if trimmed != lastDraftForRequest {
+            requestID = UUID().uuidString
+            lastDraftForRequest = trimmed
+        }
+        sending = true
+        failureBanner = ""
+        acceptedBanner = ""
+        status = ""
+        let currentRequestID = requestID
+        let pending = WatchReplyUpdate(requestID: currentRequestID, sessionID: answer.session, desktop: queue.desktop)
         queue.setSending(true)
-        defer { queue.setSending(false) }
         do {
             _ = try await Link.shared.request(["action":"reply","message_id":answer.id,"session_id":answer.session,
-                                                "text":draft,"request_id":requestID,"watch_delivery":"1",
-                                                "desktop":queue.desktop])
-            status = ""
-            queue.accepted(pending, after: answer)
+                                               "text":trimmed,"request_id":currentRequestID,"watch_delivery":"1",
+                                               "desktop":queue.desktop])
+            acceptedBanner = "Reply accepted"
+            sending = false
             draft = ""
+            lastDraftForRequest = ""
             typing = false
-            queue.setEditing(false)
             requestID = UUID().uuidString
-        } catch { status=error.localizedDescription + " Check history before retrying." }
+            queue.setEditing(false)
+            queue.setSending(false)
+            queue.accepted(pending, draft: trimmed, after: answer)
+        } catch {
+            sending = false
+            queue.setSending(false)
+            let message = error.localizedDescription
+            failureBanner = message
+            WKInterfaceDevice.current().play(.failure)
+            // Rotate requestID only on definitive pre-dispatch rejections so transport retries remain idempotent.
+            let preDispatchRejection = [
+                "open in the Codex desktop app", "busy", "Wait for", "Invalid", "changed", "Select a provider"
+            ].contains(where: { message.localizedCaseInsensitiveContains($0) })
+            if preDispatchRejection {
+                requestID = UUID().uuidString
+            }
+        }
     }
 }
 #endif

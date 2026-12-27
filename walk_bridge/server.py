@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .adapters.base import clean_for_speech
+from .speech_formatter import markdown_to_speech_paragraphs
 from .projects import recent_projects
 from .config import BridgeConfig
 from .controllers.base import (
@@ -282,17 +283,27 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
 
     @app.post("/api/wrist/speech")
     async def wrist_speech(req: WristSpeech):
-        text = clean_for_speech(req.text, max_chars=None)
+        paragraphs, _ = markdown_to_speech_paragraphs(req.text)
+        formatted = []
+        for para in paragraphs:
+            s = " ".join(para.split()).strip()
+            if not s:
+                continue
+            if s[-1] not in ".!?:;":
+                s += "."
+            formatted.append(s)
+        text = "\n".join(formatted) if formatted else clean_for_speech(req.text, max_chars=None)
         if not text:
             raise HTTPException(400, "There is no text to read.")
         try:
             path = await asyncio.to_thread(router.tts.synthesize_mp3, text)
-        except (OSError, RuntimeError, TimeoutError, subprocess.TimeoutExpired) as exc:
+        except (OSError, RuntimeError, TimeoutError, ValueError, subprocess.TimeoutExpired) as exc:
             raise HTTPException(503, "Kokoro playback is unavailable on the bridge.") from exc
         return FileResponse(path, media_type="audio/mpeg")
 
     wrist_jobs: dict[str, asyncio.Task] = {}
-    wrist_failures: dict[str, str] = {}
+    wrist_job_requests: dict[str, str] = {}
+    wrist_failures: dict[str, dict[str, str]] = {}
 
     @app.post("/api/wrist", status_code=202)
     async def wrist_reply(req: WristReply):
@@ -303,29 +314,62 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
         if not session or (session["control_method"] != "walk-app-server" and not (desktop and session["meta"].get("desktop"))):
             raise HTTPException(403, "Walk conversations only")
         text = req.text.strip()
-        if not text or len(text)>4000 or not req.request_id.strip():
+        rid = req.request_id.strip()
+        if not text or len(text) > 4000 or not rid:
             raise HTTPException(400, "Check the reply text and request ID")
-        if router.store.db.get_outbox_item(req.request_id):
-            raise HTTPException(409, "Already submitted. Check the conversation.")
-        if req.session_id in wrist_jobs or session["execution_state"] in ("running","waiting_for_approval","closed"):
+        # Idempotent duplicate-retry check: return 202 without double-sending.
+        if router.store.db.get_outbox_item(rid):
+            return {"status": "accepted", "request_id": rid, "duplicate": True}
+        if wrist_job_requests.get(req.session_id) == rid:
+            return {"status": "accepted", "request_id": rid, "duplicate": True}
+        if desktop:
+            with router.store.db.connection() as conn:
+                has_table = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='desktop_requests'"
+                ).fetchone()
+                if has_table:
+                    row = conn.execute(
+                        "SELECT state FROM desktop_requests WHERE id=?", (rid,)
+                    ).fetchone()
+                    if row and row[0] == "sent":
+                        return {"status": "accepted", "request_id": rid, "duplicate": True}
+        if req.session_id in wrist_jobs or session["execution_state"] in ("running", "waiting_for_approval", "closed"):
             raise HTTPException(409, "Conversation is busy or closed")
+        if desktop and session["meta"].get("desktop") and session["provider"] == "codex":
+            await asyncio.to_thread(
+                desktop.preflight_codex_turn,
+                session["external_session_id"],
+                session["cwd"],
+            )
+        wrist_failures.pop(req.session_id, None)
+
         async def dispatch():
             try:
                 if desktop and session["meta"].get("desktop"):
                     await asyncio.to_thread(desktop.turn, DesktopTurn(provider=session["provider"],
-                        thread=session["external_session_id"], prompt=text, request_id=req.request_id))
+                        thread=session["external_session_id"], prompt=text, request_id=rid))
                     return
                 await asyncio.to_thread(router.direct.submit_turn, req.session_id, text,
-                                        request_id=req.request_id, input_method="voice")
+                                        request_id=rid, input_method="voice")
+            except HTTPException as exc:
+                if req.session_id not in wrist_failures and len(wrist_failures) >= 64:
+                    wrist_failures.pop(next(iter(wrist_failures)))
+                detail = str(exc.detail or "The assistant couldn’t complete this turn.")
+                wrist_failures[req.session_id] = {"request_id": rid, "error": detail}
+                logging.getLogger(__name__).warning("Watch submission failed (HTTP %s): %s", exc.status_code, detail)
             except Exception as exc:
                 if req.session_id not in wrist_failures and len(wrist_failures) >= 64:
                     wrist_failures.pop(next(iter(wrist_failures)))
-                wrist_failures[req.session_id] = req.request_id
-                logging.getLogger(__name__).warning("Watch submission failed (%s)", type(exc).__name__)
+                detail = str(exc) or "The assistant couldn’t complete this turn."
+                wrist_failures[req.session_id] = {"request_id": rid, "error": detail}
+                logging.getLogger(__name__).warning("Watch submission failed (%s): %s", type(exc).__name__, detail)
             finally:
                 wrist_jobs.pop(req.session_id, None)
+                if wrist_job_requests.get(req.session_id) == rid:
+                    wrist_job_requests.pop(req.session_id, None)
+        wrist_job_requests[req.session_id] = rid
         wrist_jobs[req.session_id] = asyncio.create_task(dispatch())
-        return {"status":"accepted", "request_id":req.request_id}
+        return {"status": "accepted", "request_id": rid}
 
     @app.get("/api/mobile/history/{session_id}")
     async def mobile_history(session_id: str, before_seq: Optional[int] = None):
@@ -333,10 +377,12 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
         if not session:
             raise HTTPException(404, "Conversation not found")
         rows = router.store.get_messages(session_id, before_seq=before_seq, limit=40, latest=True)
+        failure = wrist_failures.get(session_id)
         return {
             "messages": [{k: m[k] for k in ("id","seq","role","markdown_text","created_at")} for m in rows],
             "execution_state": session["execution_state"],
-            "failed_request_id": wrist_failures.get(session_id),
+            "failed_request_id": failure["request_id"] if failure else None,
+            "failed_error": failure["error"] if failure else None,
         }
 
     @app.get("/api/events")

@@ -49,10 +49,19 @@ import WatchConnectivity
     }
 
     func pollWhileForeground() async {
+        let base = PhoneAPI.base
+        if saved.desktop != base.absoluteString,
+           let snapshot = try? await inbox(base),
+           base == PhoneAPI.base {
+            saved.desktop = snapshot.desktop
+            saved.inboxIDs = snapshot.answers.map(\.id)
+            save()
+            schedule()
+        }
         resume()
         while !Task.isCancelled {
             if saved.jobs.isEmpty && saved.desktop != nil { await poll() }
-            do { try await Task.sleep(for: .seconds(12)) }
+            do { try await Task.sleep(for: .seconds(4)) }
             catch { return }
         }
     }
@@ -146,7 +155,7 @@ import WatchConnectivity
             guard let desktop = URL(string: update.desktop),
                   let page = try? await history(desktop, update.sessionID) else { continue }
             if page.failed_request_id == update.requestID {
-                finish(job, failed: true)
+                finish(job, failed: true, error: page.failed_error)
                 continue
             }
             let messages = page.messages.sorted { $0.seq < $1.seq }
@@ -176,7 +185,11 @@ import WatchConnectivity
         guard !newAnswers.isEmpty else { return }
         let update = WatchInboxSnapshot(desktop: snapshot.desktop, answers: newAnswers)
         guard let data = try? JSONEncoder().encode(update) else { return }
-        session.transferUserInfo(["walkInbox": data])
+        let payload = ["walkInbox": data]
+        session.transferUserInfo(payload)
+        if session.isReachable {
+            session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
+        }
         saved.inboxIDs = Array(((saved.inboxIDs ?? []) + newAnswers.map(\.id)).suffix(120))
         save()
     }
@@ -186,16 +199,21 @@ import WatchConnectivity
         return try JSONDecoder().decode(ConversationHistory.History.self, from: await PhoneAPI.request(url))
     }
 
-    private func finish(_ job: Job, answer: Answer? = nil, failed: Bool = false) {
+    private func finish(_ job: Job, answer: Answer? = nil, failed: Bool = false, error: String? = nil) {
         var update = job.update
         update.answer = answer
         update.failed = failed
+        update.error = error
         saved.jobs.removeAll { $0.update.requestID == update.requestID }
         saved.completed = Array((saved.completed + [update]).suffix(32))
         save()
         let session = WCSession.default
         if session.activationState == .activated, let data = try? JSONEncoder().encode(update) {
-            session.transferUserInfo(["walkReply": data])
+            let payload = ["walkReply": data]
+            session.transferUserInfo(payload)
+            if session.isReachable {
+                session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
+            }
         }
     }
 

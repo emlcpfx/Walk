@@ -108,7 +108,8 @@ class LocalKokoroTTS:
         protected_paths: Optional[set[str]] = None,
     ) -> Path:
         """Synthesize text to a compact MP3 file in audio_cache_dir and return its Path."""
-        clean_text = " ".join(text.split()).strip()
+        lines = [" ".join(line.split()) for line in text.splitlines()]
+        clean_text = "\n".join(line for line in lines if line).strip()
         if not clean_text:
             raise ValueError("Cannot synthesize empty text")
 

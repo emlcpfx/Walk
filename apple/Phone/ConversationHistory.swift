@@ -10,7 +10,7 @@ struct RecentWalkConversation: View {
         NavigationStack {
             Group {
                 if let session {
-                    ConversationHistory(session: session, replyTo: answer, title: answer?.title ?? "Conversation")
+                    ConversationHistory(session: session, replyTo: answer, title: answer?.title ?? "Conversation", autoplayOnOpen: true)
                 } else if !message.isEmpty {
                     ContentUnavailableView("Conversation unavailable", systemImage: "bubble.left", description: Text(message))
                 } else {
@@ -43,6 +43,7 @@ struct ConversationHistory: View {
         let messages: [Message]
         let execution_state: String?
         let failed_request_id: String?
+        let failed_error: String?
     }
     private struct Pending: Equatable {
         let id, text: String
@@ -54,17 +55,24 @@ struct ConversationHistory: View {
     var thread: String? = nil
     var replyTo: Answer? = nil
     var title = "Conversation"
+    var autoplayOnOpen = false
     private let desktop = PhoneAPI.base
     @State private var draft = ""
+    @State private var retryRequestID = UUID().uuidString
+    @State private var lastDraftForRequest = ""
     @State private var rows: [Message] = []
+    @State private var seenAssistantIDs: Set<String> = []
+    @State private var executionState: String?
     @State private var pending: Pending?
     @State private var submitting = false
     @State private var loading = false
     @State private var loaded = false
     @State private var more = false
     @State private var status = ""
+    @State private var isBlocked = false
     @State private var speaker = AnswerSpeaker()
     @State private var voice = PhoneVoiceCapture()
+    @Environment(\.scenePhase) private var scenePhase
     @AccessibilityFocusState private var focusedStatus: Bool
 
     var body: some View {
@@ -85,19 +93,13 @@ struct ConversationHistory: View {
                     if let pending, sentMessageSequence(pending) == nil {
                         messageRow(.init(id: pending.id, role: "user", markdown_text: pending.text, seq: pending.after))
                     }
-                    if !status.isEmpty {
-                        Label(status, systemImage: pending == nil ? "info.circle" : "clock")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .accessibilityFocused($focusedStatus)
-                    }
                     Color.clear.frame(height: 1).id("conversation-end")
                 }
                 .padding()
             }
             .defaultScrollAnchor(.bottom)
             .onChange(of: rows.last?.id) { _, _ in
-                if pending != nil { scroll.scrollTo("conversation-end", anchor: .bottom) }
+                scroll.scrollTo("conversation-end", anchor: .bottom)
             }
             .onChange(of: pending?.id) { _, _ in
                 scroll.scrollTo("conversation-end", anchor: .bottom)
@@ -105,12 +107,15 @@ struct ConversationHistory: View {
             .refreshable { await refresh(syncDesktop: true) }
             .safeAreaInset(edge: .bottom) {
                 VStack(alignment: .leading, spacing: 8) {
-                    PhoneVoiceInput(title: "Dictate reply", text: $draft, onStart: speaker.stop,
+                    stateBanner
+                    PhoneVoiceInput(title: "Dictate reply", text: $draft, onStart: speaker.pause,
                                     onSend: { Task { await send() } }, capture: voice)
                         .disabled(pending != nil || !loaded)
                     if !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("Send reply", systemImage: "arrow.up.circle") { Task { await send() } }
-                            .disabled(voice.isListening || pending != nil || !loaded)
+                        Button(isBlocked ? "Retry reply" : "Send reply", systemImage: "arrow.up.circle") {
+                            Task { await send() }
+                        }
+                        .disabled(voice.isListening || pending != nil || !loaded)
                     }
                 }
                 .padding(.horizontal)
@@ -129,26 +134,99 @@ struct ConversationHistory: View {
                 .disabled(loading || submitting)
             }
         }
-        .task {
+        .onChange(of: draft) { _, newValue in
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty && trimmed != lastDraftForRequest {
+                retryRequestID = UUID().uuidString
+                lastDraftForRequest = trimmed
+            }
+        }
+        .task(id: scenePhase) {
+            guard scenePhase == .active else { return }
             SiriConversation.remember(session, on: desktop)
-            await refresh()
+            await refresh(syncDesktop: !loaded && provider != nil && thread != nil)
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(8)) }
+                do { try await Task.sleep(for: .seconds(4)) }
                 catch { return }
-                if pending == nil { await refresh() }
+                if pending == nil {
+                    await refresh(syncDesktop: provider != nil && thread != nil)
+                }
             }
         }
         .task(id: pending?.id) {
             guard let id = pending?.id else { return }
-            for _ in 0..<60 {
+            for _ in 0..<80 {
                 guard !Task.isCancelled && pending?.id == id else { return }
                 if !submitting { await refresh() }
                 do { try await Task.sleep(for: .seconds(3)) }
                 catch { return }
             }
-            if pending?.id == id { status = "Still waiting for a reply. Pull down to check again." }
+            if pending?.id == id {
+                status = "Still waiting for the assistant. Walk will keep checking automatically."
+            }
         }
         .onDisappear { speaker.stop() }
+    }
+
+    @ViewBuilder
+    private var stateBanner: some View {
+        if voice.isListening {
+            Label(voice.isRecording ? "Listening — say “send reply” to send" : "Starting microphone…",
+                  systemImage: "waveform")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.green)
+        } else if submitting {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text("Sending reply…").font(.footnote.weight(.semibold))
+            }
+        } else if isBlocked || !status.isEmpty && pending == nil {
+            Label(status, systemImage: "exclamationmark.triangle.fill")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+                .accessibilityFocused($focusedStatus)
+        } else if executionState == "waiting_for_approval" {
+            Label("Blocked — waiting for approval on your Mac.", systemImage: "lock.fill")
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(.orange)
+        } else if pending != nil || executionState == "running" {
+            HStack(spacing: 6) {
+                ProgressView().controlSize(.small)
+                Text(status.isEmpty ? "Waiting for reply…" : status)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .accessibilityFocused($focusedStatus)
+            }
+        } else if speaker.isPreparing {
+            HStack(spacing: 8) {
+                ProgressView().controlSize(.small)
+                Text("Preparing Kokoro audio…").font(.footnote)
+                Spacer()
+                Button("Cancel") { speaker.stop() }.font(.footnote)
+            }
+        } else if speaker.isPlaying || speaker.isPaused,
+                  let activeID = speaker.selectedID,
+                  let activeMsg = rows.first(where: { $0.id == activeID }) {
+            HStack(spacing: 8) {
+                Image(systemName: speaker.isPlaying ? "waveform" : "pause.circle")
+                    .foregroundStyle(Color.accentColor)
+                Text(speaker.isPlaying ? "Playing Kokoro reply" : "Kokoro reply paused")
+                    .font(.footnote.weight(.medium))
+                Spacer()
+                Button(speaker.buttonTitle(for: activeID), systemImage: speaker.buttonIcon(for: activeID)) {
+                    speaker.toggle(activeID, text: activeMsg.markdown_text, desktop: desktop)
+                }
+                .labelStyle(.iconOnly)
+                Button("Replay", systemImage: "arrow.counterclockwise") {
+                    speaker.replay(activeID, text: activeMsg.markdown_text, desktop: desktop)
+                }
+                .labelStyle(.iconOnly)
+            }
+        } else if let error = speaker.error {
+            Label(error, systemImage: "speaker.slash")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+        }
     }
 
     private func messageRow(_ message: Message) -> some View {
@@ -159,12 +237,22 @@ struct ConversationHistory: View {
                 .foregroundStyle(.secondary)
             Text(message.markdown_text).textSelection(.enabled)
             if !isUser && message.role == "assistant" {
-                Button("Listen / Stop", systemImage: "speaker.wave.2") {
-                    do { try speaker.toggle(message.markdown_text) }
-                    catch { status = error.localizedDescription }
+                HStack(spacing: 14) {
+                    Button(speaker.buttonTitle(for: message.id), systemImage: speaker.buttonIcon(for: message.id)) {
+                        speaker.toggle(message.id, text: message.markdown_text, desktop: desktop)
+                    }
+                    .font(.footnote)
+                    .disabled(voice.isListening || !loaded)
+                    Button("Replay", systemImage: "arrow.counterclockwise") {
+                        speaker.replay(message.id, text: message.markdown_text, desktop: desktop)
+                    }
+                    .font(.footnote)
+                    .disabled(voice.isListening || !loaded)
                 }
-                .font(.footnote)
-                .disabled(voice.isListening)
+                if speaker.selectedID == message.id, let error = speaker.error {
+                    Text(error).font(.footnote).foregroundStyle(.orange)
+                        .accessibilityAddTraits(.updatesFrequently)
+                }
             }
         }
         .padding(12)
@@ -184,9 +272,14 @@ struct ConversationHistory: View {
     @MainActor private func send() async {
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard pending == nil, !text.isEmpty else { return }
-        let turn = Pending(id: UUID().uuidString, text: text, after: rows.last?.seq ?? 0)
+        if text != lastDraftForRequest {
+            retryRequestID = UUID().uuidString
+            lastDraftForRequest = text
+        }
+        let turn = Pending(id: retryRequestID, text: text, after: rows.last?.seq ?? 0)
         pending = turn
         submitting = true
+        isBlocked = false
         draft = ""
         status = "Sending…"
         focusedStatus = true
@@ -201,11 +294,21 @@ struct ConversationHistory: View {
             } else {
                 throw WalkError(message: "This conversation is still loading.")
             }
-            status = "Message accepted. Waiting for a reply…"
+            lastDraftForRequest = ""
+            retryRequestID = UUID().uuidString
+            status = "Waiting for reply…"
         } catch {
             pending = nil
             draft = text
-            status = error.localizedDescription + " Refresh before retrying."
+            isBlocked = true
+            let message = error.localizedDescription
+            status = message
+            let preDispatchRejection = [
+                "open in the Codex desktop app", "busy", "Wait for", "Invalid", "changed", "Select a provider"
+            ].contains(where: { message.localizedCaseInsensitiveContains($0) })
+            if preDispatchRejection {
+                retryRequestID = UUID().uuidString
+            }
         }
     }
 
@@ -215,25 +318,49 @@ struct ConversationHistory: View {
         defer { loading = false }
         do {
             if syncDesktop, pending == nil, let provider, let thread {
-                _ = try await PhoneAPI.request(desktop.appendingPathComponent("api/desktop/\(provider)/\(thread)"), timeout: 60)
+                _ = try? await PhoneAPI.request(desktop.appendingPathComponent("api/desktop/\(provider)/\(thread)"), timeout: 30)
             }
             var url = desktop.appendingPathComponent("api/mobile/history").appendingPathComponent(session)
             if older, let first = rows.first {
                 url = url.appending(queryItems: [.init(name: "before_seq", value: String(first.seq))])
             }
             let page = try JSONDecoder().decode(History.self, from: await PhoneAPI.request(url))
+            let wasLoaded = loaded
             let incoming = Set(page.messages.map(\.id))
             rows = (rows.filter { !incoming.contains($0.id) } + page.messages).sorted { $0.seq < $1.seq }
+            executionState = page.execution_state
             if older || !loaded { more = page.messages.count == 40 }
             loaded = true
+
+            let assistantMessages = rows.filter { $0.role == "assistant" }
+            if !wasLoaded {
+                seenAssistantIDs = Set(assistantMessages.map(\.id))
+                if autoplayOnOpen && !WatchPresence.shared.isActiveOnWrist && !voice.isListening {
+                    let target = replyTo.flatMap { r in assistantMessages.first(where: { $0.id == r.id }) }
+                        ?? assistantMessages.last
+                    if let target {
+                        speaker.play(target.id, text: target.markdown_text, desktop: desktop, automatic: true)
+                    }
+                }
+            } else if !older, let newest = assistantMessages.last, !seenAssistantIDs.contains(newest.id) {
+                seenAssistantIDs.formUnion(assistantMessages.map(\.id))
+                if !WatchPresence.shared.isActiveOnWrist && !voice.isListening && scenePhase == .active {
+                    speaker.play(newest.id, text: newest.markdown_text, desktop: desktop, automatic: true)
+                }
+            } else {
+                seenAssistantIDs.formUnion(assistantMessages.map(\.id))
+            }
+
             if let turn = pending, !submitting {
                 if page.failed_request_id == turn.id {
                     pending = nil
                     draft = turn.text
-                    status = "The assistant couldn’t complete this turn. Check the conversation before retrying."
+                    isBlocked = true
+                    status = page.failed_error ?? "The assistant couldn’t complete this turn."
                 } else if let sent = sentMessageSequence(turn),
                           rows.contains(where: { $0.role == "assistant" && $0.seq > sent }) {
                     pending = nil
+                    isBlocked = false
                     status = ""
                 } else if page.execution_state == "waiting_for_approval" {
                     status = "Waiting for approval on the desktop."
@@ -242,7 +369,10 @@ struct ConversationHistory: View {
                 }
             }
         } catch {
-            if !Task.isCancelled { status = error.localizedDescription + " Pull down to reconnect." }
+            if !Task.isCancelled {
+                isBlocked = true
+                status = error.localizedDescription
+            }
         }
     }
 }

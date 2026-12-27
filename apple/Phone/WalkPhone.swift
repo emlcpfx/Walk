@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import Security
 import FoundationModels
@@ -84,6 +85,42 @@ enum PhoneAPI {
         return data
     }
 
+    static func speechBridge(for desktop: URL) -> URL {
+        MacPairing.current?.url ?? desktop
+    }
+
+    static func fullAnswerText(_ id: String, on desktop: URL) async throws -> String {
+        let answer = desktop.appendingPathComponent("api/wrist").appendingPathComponent(id)
+        var text = ""
+        var offset = 0
+        repeat {
+            try Task.checkCancellation()
+            let url = answer.appending(queryItems: [.init(name: "offset", value: String(offset))])
+            let page = try JSONDecoder().decode(Page.self, from: await request(url))
+            guard page.next == 0 || page.next > offset else {
+                throw WalkError(message: "Invalid answer position.")
+            }
+            text += page.body
+            guard text.unicodeScalars.count <= 32_000 else {
+                throw WalkError(message: "This answer is too long for Kokoro playback.")
+            }
+            offset = page.next
+        } while offset > 0
+        return text
+    }
+
+    static func kokoroAudio(_ text: String, on bridge: URL) async throws -> Data {
+        guard text.unicodeScalars.count <= 32_000 else {
+            throw WalkError(message: "This answer is too long for Kokoro playback.")
+        }
+        let endpoint = bridge.appendingPathComponent("api/wrist/speech")
+        let audio = try await request(endpoint, body: ["text": text], timeout: 120)
+        guard !audio.isEmpty, audio.count <= 10_000_000 else {
+            throw WalkError(message: "Invalid speech audio.")
+        }
+        return audio
+    }
+
     static func request(_ url: URL, body: [String:String]? = nil, timeout: TimeInterval = 15) async throws -> Data {
         if let mac = MacPairing.current, url.host == mac.url.host, url.port == mac.url.port, url.scheme == "https" {
             return try await perform(url, body, timeout, mac.password, MacPairing.session)
@@ -156,7 +193,7 @@ private actor WatchSpeechRelay {
             result = nil
             self.token = token
             let desktop = PhoneAPI.base
-            let voiceBridge = MacPairing.current?.url ?? desktop
+            let voiceBridge = PhoneAPI.speechBridge(for: desktop)
             fetch = Task {
                 do {
                     let audio = try await Self.prepare(id, desktop: desktop, voiceBridge: voiceBridge)
@@ -189,13 +226,10 @@ private actor WatchSpeechRelay {
             let page = try JSONDecoder().decode(Page.self, from: await PhoneAPI.request(url))
             guard page.next == 0 || page.next > offset else { throw WalkError(message: "Invalid answer position.") }
             text += page.body
-            guard text.unicodeScalars.count <= 32_000 else { throw WalkError(message: "This answer is too long to read on Watch.") }
+            guard text.unicodeScalars.count <= 32_000 else { throw WalkError(message: "This answer is too long for Kokoro playback.") }
             offset = page.next
         } while offset > 0
-        let endpoint = voiceBridge.appendingPathComponent("api/wrist/speech")
-        let audio = try await PhoneAPI.request(endpoint, body: ["text": text], timeout: 120)
-        guard !audio.isEmpty, audio.count <= 10_000_000 else { throw WalkError(message: "Invalid speech audio.") }
-        return audio
+        return try await PhoneAPI.kokoroAudio(text, on: voiceBridge)
     }
 }
 
@@ -211,12 +245,16 @@ private actor WatchSpeechRelay {
     @AppStorage(WalkRoute.preference) private var requestedRoute = ""
     @State private var needsWatchDictationPermission = PhoneDictation.needsPermission
     @State private var watchDictationPermissionDenied = false
+    @State private var needsMicrophonePermission = AVAudioApplication.shared.recordPermission != .granted
+    @State private var microphonePermissionDenied = AVAudioApplication.shared.recordPermission == .denied
+    @State private var localCapabilityNotice = LocalWalk.capabilityNotice
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("useMac") private var useMac = false
     @AppStorage("walkProvider") private var provider = "codex"
     init() {
         _ = MacPairing.current
         _ = Link.shared
+        WalkShortcuts.updateAppShortcutParameters()
         #if DEBUG
         if ProcessInfo.processInfo.environment["WALK_OPEN_RECENT"] == "1" {
             _sheet = State(initialValue: .recent)
@@ -310,7 +348,30 @@ private actor WatchSpeechRelay {
                         if watchDictationPermissionDenied {
                             Text("Allow Speech Recognition for Walk in iPhone Settings.")
                                 .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
+                    }
+                    if needsMicrophonePermission {
+                        if microphonePermissionDenied {
+                            Text("Allow Microphone access for Walk in iPhone Settings to dictate replies.")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal)
+                        } else {
+                            Button("Enable microphone access") {
+                                Task {
+                                    let allowed = await AVAudioApplication.requestRecordPermission()
+                                    needsMicrophonePermission = !allowed
+                                    microphonePermissionDenied = !allowed
+                                }
+                            }
+                        }
+                    }
+                    if let notice = localCapabilityNotice {
+                        Text(notice)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal)
                     }
                     Picker("Provider", selection: $provider) {
                         Text("Codex").tag("codex")
@@ -333,6 +394,10 @@ private actor WatchSpeechRelay {
                 .onChange(of: scenePhase, initial: true) { _, phase in
                     if phase == .active {
                         needsWatchDictationPermission = PhoneDictation.needsPermission
+                        let mic = AVAudioApplication.shared.recordPermission
+                        needsMicrophonePermission = mic != .granted
+                        microphonePermissionDenied = mic == .denied
+                        localCapabilityNotice = LocalWalk.capabilityNotice
                     }
                 }
                 .task(id: scenePhase) {
@@ -436,7 +501,8 @@ struct NewConversation: View {
             .navigationBarTitleDisplayMode(.inline)
             .navigationDestination(item: $opened) { chat in
                 ConversationHistory(session: chat.session, provider: chat.thread.isEmpty ? nil : provider,
-                                    thread: chat.thread.isEmpty ? nil : chat.thread, title: chat.title ?? "Conversation")
+                                    thread: chat.thread.isEmpty ? nil : chat.thread, title: chat.title ?? "Conversation",
+                                    autoplayOnOpen: true)
             }
             .interactiveDismissDisabled(sending)
             .toolbar {
@@ -501,7 +567,7 @@ struct NewConversation: View {
             UserDefaults.standard.set(project, forKey: lastKey)
             opened = DesktopList.Opened(session: id, thread: "", title: "Conversation")
         } catch {
-            status = error.localizedDescription + " Check Answers before retrying."
+            status = error.localizedDescription + " Your prompt is saved here — tap Send to retry."
         }
     }
 }

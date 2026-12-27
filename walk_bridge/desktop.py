@@ -14,6 +14,7 @@ from pathlib import Path
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 
+from .controllers.base import ControllerError
 from .transcripts import ClaudeTranscriptReader, AntigravityTranscriptReader
 from .transcripts.antigravity import _lookup_summary_metadata
 
@@ -182,6 +183,22 @@ class Desktop:
                         markdown_text=text, created_at=date, ignore_duplicate=True, is_authoritative=True)
             return {"session": s["id"], "thread": key, "title": s["title"]}
 
+    def preflight_codex_turn(self, key: str, cwd: str) -> None:
+        turns = self.codex.get_history(key)
+        if turns and turns[-1].get("status") == "inProgress":
+            raise HTTPException(409, "Wait for the current desktop turn to finish.")
+        writer = self.router.direct._controller_for("walk-app-server", key)
+        try:
+            writer.resume_session(key, cwd=cwd or None)
+        except ControllerError as exc:
+            msg = str(exc)
+            if "already has an active writer" in msg.lower():
+                raise HTTPException(
+                    409,
+                    "This Codex conversation is open in the Codex desktop app. Switch away from or close it on your Mac, then retry.",
+                ) from exc
+            raise HTTPException(502, f"Codex unavailable: {msg}") from exc
+
     def turn(self, req):
         provider, key, prompt = req.provider, req.thread, req.prompt.strip()
         if provider not in PROVIDERS or not prompt:
@@ -203,10 +220,22 @@ class Desktop:
             with self.db.transaction() as conn:
                 conn.execute("""CREATE TABLE IF NOT EXISTS desktop_requests
                     (id TEXT PRIMARY KEY, provider TEXT, thread TEXT, state TEXT)""")
-                if not conn.execute("INSERT OR IGNORE INTO desktop_requests VALUES (?,?,?,'started')",
-                                    (rid,provider,key)).rowcount:
-                    raise HTTPException(409, "Already submitted. Refresh history before retrying.")
+                existing = conn.execute("SELECT state FROM desktop_requests WHERE id=?", (rid,)).fetchone()
+                if existing:
+                    if existing[0] == "started":
+                        conn.execute(
+                            "UPDATE desktop_requests SET provider=?, thread=? WHERE id=?",
+                            (provider, key, rid),
+                        )
+                    else:
+                        raise HTTPException(409, "Already submitted. Refresh history before retrying.")
+                else:
+                    conn.execute(
+                        "INSERT INTO desktop_requests VALUES (?,?,?,'started')",
+                        (rid, provider, key),
+                    )
             self.busy.add(destination)
+        dispatched = False
         try:
             if provider == "codex":
                 if key:
@@ -217,13 +246,24 @@ class Desktop:
                 else:
                     writer, info = self.router.direct.create_writer("walk-app-server", cwd)
                     key = info.external_session_id
-                result = writer.submit_turn(key, prompt, cwd=cwd, client_user_message_id=rid)
+                dispatched = True
+                try:
+                    result = writer.submit_turn(key, prompt, cwd=cwd, client_user_message_id=rid)
+                except ControllerError as exc:
+                    if "already has an active writer" in str(exc).lower():
+                        dispatched = False
+                        raise HTTPException(
+                            409,
+                            "This Codex conversation is open in the Codex desktop app. Switch away from or close it on your Mac, then retry.",
+                        ) from exc
+                    raise
                 if result.external_session_id != key or result.status != "completed":
                     raise HTTPException(502, "Check the turn in Codex before retrying.")
             elif provider == "claude":
                 cli = self.router.adapters["claude"]._find_cli()
                 flag = "--resume" if key else "--session-id"
                 key = key or str(uuid.uuid4())
+                dispatched = True
                 data = run_cli([cli, "--output-format", "json", flag, key, "-p", "--", prompt], cwd)
                 if data.get("session_id") != key:
                     raise HTTPException(502, "Claude did not confirm the requested thread.")
@@ -231,6 +271,7 @@ class Desktop:
                 cli = agentapi()
                 if prompt.startswith("-"):
                     raise HTTPException(400, "Start your message with a word.")
+                dispatched = True
                 if key:
                     run_cli([*cli, "send-message", "--as-user", key, prompt], cwd or None)
                 else:
@@ -245,6 +286,11 @@ class Desktop:
                     return self.open(provider, key)
                 time.sleep(.5)
             raise HTTPException(502, "Sent. Refresh desktop conversations to load the result.")
+        except Exception:
+            if not dispatched:
+                with self.db.transaction() as conn:
+                    conn.execute("DELETE FROM desktop_requests WHERE id=? AND state='started'", (rid,))
+            raise
         finally:
             with self.lock:
                 self.busy.discard(destination)

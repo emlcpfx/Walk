@@ -2,9 +2,9 @@
 set -eu
 umask 077
 cd "${0:A:h}/.."
-root="$HOME/Library/Application Support/WalkLocal"
+root="${WALK_MAC_ROOT:-$HOME/Library/Application Support/WalkLocal}"
 [[ -s "$root/password" && -s "$root/phone.key" && -x .venv/bin/python ]] || { print "Pair the phone and install bridge dependencies first."; exit 1; }
-label=org.walkbridge.app.local
+label="${WALK_MAC_LABEL:-org.walkbridge.app.local}"
 plist="$HOME/Library/LaunchAgents/$label.plist"
 mkdir -p "$HOME/Library/LaunchAgents"
 export WALK_MAC_ADDRESS="${WALK_MAC_ADDRESS:-$(ipconfig getifaddr en0)}"
@@ -15,7 +15,7 @@ export WALK_CODEX_CLI="$(command -v codex)"
 import os,sys,plistlib
 from pathlib import Path
 label,plist,root=sys.argv[1:]
-env={k:os.environ[k] for k in ("PATH","WALK_MAC_ADDRESS","WALK_MAC_PORT","WALK_CODEX_CLI","WALK_WORKSPACES_ROOT","WALK_KOKORO_PYTHON") if k in os.environ}
+env={k:os.environ[k] for k in ("PATH","WALK_MAC_ADDRESS","WALK_MAC_PORT","WALK_MAC_ROOT","WALK_CODEX_CLI","WALK_WORKSPACES_ROOT","WALK_KOKORO_PYTHON","HF_HUB_OFFLINE") if k in os.environ}
 with open(plist,"wb") as f:
     plistlib.dump(dict(Label=label, WorkingDirectory=os.getcwd(), RunAtLoad=True,
         ProgramArguments=[str(Path.cwd()/".venv/bin/python"),"-m","walk_bridge.mac_mobile"],

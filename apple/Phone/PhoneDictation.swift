@@ -12,6 +12,7 @@ import UIKit
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var recognition: SFSpeechRecognitionTask?
     private var expiry: Task<Void, Never>?
+    private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var update = DictationUpdate()
     private let format = AVAudioFormat(
         standardFormatWithSampleRate: 16_000, channels: 1
@@ -43,8 +44,20 @@ import UIKit
                 }
             case .stop:
                 if startingSession == packet.session { startingSession = nil }
-                if session == packet.session { stop() }
-                return DictationUpdate(finished: true)
+                guard session == packet.session else {
+                    return DictationUpdate(finished: true)
+                }
+                request?.endAudio()
+                if !update.finished {
+                    try? await Task.sleep(for: .milliseconds(180))
+                }
+                let finalUpdate = DictationUpdate(
+                    transcript: update.transcript,
+                    finished: true,
+                    error: update.error
+                )
+                stop()
+                return finalUpdate
             }
             return update
         } catch {
@@ -68,6 +81,9 @@ import UIKit
         }
         let recognizer = try Self.makeRecognizer()
         stop()
+        backgroundTask = UIApplication.shared.beginBackgroundTask(withName: "Walk Watch Dictation") { [weak self] in
+            Task { @MainActor in self?.stop() }
+        }
         session = id
         update = DictationUpdate()
         self.recognizer = recognizer
@@ -145,5 +161,9 @@ import UIKit
         recognition = nil
         recognizer = nil
         update = DictationUpdate()
+        if backgroundTask != .invalid {
+            UIApplication.shared.endBackgroundTask(backgroundTask)
+            backgroundTask = .invalid
+        }
     }
 }

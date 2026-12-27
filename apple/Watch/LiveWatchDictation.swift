@@ -2,6 +2,40 @@ import AVFoundation
 import Observation
 import OSLog
 
+private final class PCMBufferQueue: @unchecked Sendable {
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var overflowed = false
+    private let maxBufferedBytes = 480_000 // 15 seconds at 16kHz mono Int16
+
+    func append(_ chunk: Data) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if buffer.count + chunk.count > maxBufferedBytes {
+            overflowed = true
+            return false
+        }
+        buffer.append(chunk)
+        return true
+    }
+
+    func drain(maxBytes: Int = 32_000) -> Data {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !buffer.isEmpty else { return Data() }
+        let count = min(buffer.count, maxBytes - (maxBytes % MemoryLayout<Int16>.size))
+        let out = buffer.prefix(count)
+        buffer.removeFirst(count)
+        return Data(out)
+    }
+
+    var didOverflow: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return overflowed
+    }
+}
+
 @MainActor @Observable final class LiveWatchDictation {
     private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "org.walkbridge.app.watchkitapp",
                                     category: "WatchDictation")
@@ -33,7 +67,7 @@ import OSLog
                 _ = try await update(.init(action: .start, session: id))
                 try Task.checkCancellation()
                 stage = "Watch microphone startup"
-                let audio = try microphone()
+                let pcmQueue = try microphone()
                 stage = "recognition"
                 expiry = Task {
                     do { try await Task.sleep(for: .seconds(55)) }
@@ -44,10 +78,20 @@ import OSLog
                     }
                 }
 
-                for try await bytes in audio {
+                while !Task.isCancelled && session == id {
+                    let bytes = pcmQueue.drain(maxBytes: 32_000)
+                    if bytes.isEmpty {
+                        if pcmQueue.didOverflow {
+                            throw WalkError(message: "The iPhone connection was too slow for live dictation.")
+                        }
+                        try await Task.sleep(for: .milliseconds(120))
+                        continue
+                    }
                     let result = try await update(.init(action: .audio, session: id, audio: bytes))
                     try Task.checkCancellation()
-                    transcript = result.transcript
+                    if !result.transcript.isEmpty {
+                        transcript = result.transcript
+                    }
                     let command = WatchVoiceCommand(transcript: transcript)
                     if case .send(let message) = command {
                         finish(.send(message), onCommand: onCommand)
@@ -126,7 +170,7 @@ import OSLog
         return result
     }
 
-    private func microphone() throws -> AsyncThrowingStream<Data, Error> {
+    private func microphone() throws -> PCMBufferQueue {
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(.playAndRecord, mode: .default)
@@ -145,17 +189,17 @@ import OSLog
             try? session.setActive(false, options: .notifyOthersOnDeactivation)
             throw WalkError(message: "The Watch microphone is unavailable.")
         }
-        let (stream, continuation) = AsyncThrowingStream<Data, Error>.makeStream(bufferingPolicy: .bufferingOldest(16))
+        let pcmQueue = PCMBufferQueue()
         input.installTap(onBus: 0, bufferSize: AVAudioFrameCount(source.sampleRate / 5), format: source,
-                         block: Self.audioTap(converter, source: source, destination: destination, continuation: continuation))
+                         block: Self.audioTap(converter, source: source, destination: destination, queue: pcmQueue))
         self.engine = engine
         try engine.start()
-        return stream
+        return pcmQueue
     }
 
     private nonisolated static func audioTap(
         _ converter: AVAudioConverter, source: AVAudioFormat, destination: AVAudioFormat,
-        continuation: AsyncThrowingStream<Data, Error>.Continuation
+        queue: PCMBufferQueue
     ) -> AVAudioNodeTapBlock {
         { buffer, _ in
             let capacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * 16_000 / source.sampleRate)) + 32
@@ -169,14 +213,11 @@ import OSLog
                 return buffer
             }
             if conversion == .error {
-                continuation.finish(throwing: WalkError(message: "Unable to read the Watch microphone."))
                 return
             }
             guard output.frameLength > 0, let samples = output.int16ChannelData?[0] else { return }
             let chunk = Data(bytes: samples, count: Int(output.frameLength) * MemoryLayout<Int16>.size)
-            if case .dropped = continuation.yield(chunk) {
-                continuation.finish(throwing: WalkError(message: "The iPhone connection is too slow for live dictation."))
-            }
+            _ = queue.append(chunk)
         }
     }
 }

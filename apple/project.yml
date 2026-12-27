@@ -45,10 +45,15 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: $(WALK_BUNDLE_ID).watchkitapp
         TARGETED_DEVICE_FAMILY: "4"
         SKIP_INSTALL: YES
-        INFOPLIST_KEY_WKApplication: YES
-        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: $(WALK_BUNDLE_ID)
-        INFOPLIST_KEY_CFBundleDisplayName: Walk
-        INFOPLIST_KEY_NSMicrophoneUsageDescription: Dictate a Walk reply and send it by saying “send reply”.
+    info:
+      path: Generated/Watch.plist
+      properties:
+        CFBundleDisplayName: Walk
+        WKApplication: true
+        WKCompanionAppBundleIdentifier: $(WALK_BUNDLE_ID)
+        NSMicrophoneUsageDescription: Dictate a Walk reply and send it by saying “send reply”.
+        UIBackgroundModes:
+          - audio
 schemes:
   Walk:
     build:

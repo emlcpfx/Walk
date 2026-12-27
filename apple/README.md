@@ -59,7 +59,7 @@ uv pip install --python "$kokoro_env/bin/python" 'torch==2.8.0' kokoro soundfile
 apple/start-mac.zsh
 ```
 
-The model is downloaded on first use. The iPhone sends the selected reply to the paired bridge for synthesis, then relays the resulting audio to the Watch.
+The model is downloaded on first use. Walk’s Listen controls on iPhone and Apple Watch use Kokoro. The iPhone sends the selected answer to the paired Mac bridge if available, or to the selected desktop bridge, and plays the audio locally or relays it to the Watch. Listening to an on-device answer also sends its text to the bridge. Siri’s spoken dialogs use the Siri voice.
 
 ## Connect the native apps to a Windows bridge
 
