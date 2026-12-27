@@ -200,7 +200,7 @@ struct Inbox: View {
     @State private var voice = PhoneVoiceCapture()
     private var speaker = AnswerSpeaker.shared
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("pocketWalkMode") private var pocketWalkMode = false
+    @AppStorage("pocketWalkMode") private var pocketWalkMode = true
     @AppStorage("walkPlaybackMode") private var playbackMode = "full"
     @State private var lastAutoplayedSessionID: String?
     private var canRunVoiceLoop: Bool { scenePhase == .active || pocketWalkMode }
@@ -220,68 +220,86 @@ struct Inbox: View {
 
     var body: some View {
         List {
-            if let current = currentCard ?? answers.first(where: { $0.id == speaker.selectedID }),
-               (speaker.isPreparing || speaker.isPlaying || speaker.isPaused || speaker.error != nil
-                || voice.isListening || quickSending || !autoplayQueue.isEmpty || !quickStatus.isEmpty) {
-                Section {
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Image(systemName: speaker.error != nil ? "exclamationmark.triangle.fill"
-                                  : (voice.isListening ? "mic.fill"
-                                  : (quickSending ? "paperplane.fill"
-                                  : (speaker.isPlaying ? "waveform"
-                                  : (speaker.isPaused ? "pause.circle" : "clock")))))
-                                .foregroundStyle(speaker.error != nil ? .orange : (voice.isListening ? .green : .accentColor))
-                            Text(voice.isListening
-                                 ? (voice.isRecording ? "Listening — say reply + “send reply”, or “next”" : "Starting mic…")
-                                 : (quickSending ? "Sending reply…"
-                                 : (speaker.error != nil ? "Audio blocked"
-                                 : (speaker.isPreparing ? "Preparing Kokoro audio…"
-                                 : (speaker.isPlaying ? "Playing latest reply"
-                                 : (speaker.isPaused ? "Reply paused" : "Ready for reply"))))))
-                                .font(.footnote.weight(.semibold))
+            Section {
+                let active = currentCard ?? answers.first(where: { $0.id == speaker.selectedID }) ?? visibleConversations.first
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Image(systemName: speaker.error != nil ? "exclamationmark.triangle.fill"
+                              : (voice.isListening ? "mic.fill"
+                              : (quickSending ? "paperplane.fill"
+                              : (speaker.isPlaying ? "waveform"
+                              : (speaker.isPaused ? "pause.circle" : "dot.radiowaves.left.and.right")))))
+                            .foregroundStyle(speaker.error != nil ? .orange
+                                             : (voice.isListening ? .green
+                                             : (pocketWalkMode ? .green : .secondary)))
+                        Text(voice.isListening
+                             ? (voice.isRecording ? "Listening — reply + “send reply”, or “next”" : "Starting mic…")
+                             : (quickSending ? "Sending reply…"
+                             : (speaker.error != nil ? "Audio blocked"
+                             : (speaker.isPreparing ? "Preparing Kokoro audio…"
+                             : (speaker.isPlaying ? "Playing agent recap"
+                             : (speaker.isPaused ? "Paused — say “resume” or tap Play"
+                             : (pocketWalkMode ? "Live Feed — waiting for agent recaps" : "Live Feed paused")))))))
+                            .font(.footnote.weight(.semibold))
+                        Spacer()
+                        Toggle("Live", isOn: $pocketWalkMode)
+                            .labelsHidden()
+                            .tint(.green)
+                    }
+                    if let active {
+                        HStack(spacing: 6) {
+                            if let provider = active.provider, !provider.isEmpty {
+                                Text(provider.capitalized)
+                                    .font(.caption2.weight(.semibold))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.15), in: Capsule())
+                            }
+                            Text(active.project ?? active.title)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            if !autoplayQueue.isEmpty {
+                                Spacer()
+                                Text("+\(autoplayQueue.count) queued")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
-                        Text(current.title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        if !quickDraft.isEmpty {
-                            Text(quickDraft).font(.caption)
-                        }
-                        if !autoplayQueue.isEmpty {
-                            Text("\(autoplayQueue.count) more queued").font(.caption2).foregroundStyle(.secondary)
-                        }
-                        if let error = speaker.error {
-                            Text(error).font(.caption).foregroundStyle(.orange)
-                        } else if !quickStatus.isEmpty {
-                            Text(quickStatus).font(.caption).foregroundStyle(.secondary)
-                        }
+                    }
+                    if !quickDraft.isEmpty {
+                        Text(quickDraft).font(.caption)
+                    }
+                    if let error = speaker.error {
+                        Text(error).font(.caption).foregroundStyle(.orange)
+                    } else if !quickStatus.isEmpty {
+                        Text(quickStatus).font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let active {
                         HStack(spacing: 12) {
-                            Button(voice.isListening ? "Stop mic" : "Dictate",
-                                   systemImage: voice.isListening ? "stop.circle" : "mic") {
+                            Button(voice.isListening ? "Stop mic" : "Reply",
+                                   systemImage: voice.isListening ? "stop.circle" : "mic.fill") {
+                                currentCard = active
                                 if voice.isListening {
                                     voice.stop()
                                 } else {
-                                    speaker.pause()
+                                    speaker.pause(deactivateSession: false)
                                     quickStatus = ""
                                     Task {
                                         await voice.start(
                                             updating: $quickDraft,
                                             automatic: false,
-                                            onSend: { Task { await sendQuickReply(for: current) } },
-                                            onCommand: { handleQuickCommand($0, for: current) }
+                                            onSend: { Task { await sendQuickReply(for: active) } },
+                                            onCommand: { handleQuickCommand($0, for: active) }
                                         )
                                     }
                                 }
                             }
-                            .font(.footnote)
+                            .font(.footnote.weight(.medium))
                             .disabled(quickSending)
-                            Button(speaker.buttonTitle(for: current.id), systemImage: speaker.buttonIcon(for: current.id)) {
+                            Button(speaker.buttonTitle(for: active.id), systemImage: speaker.buttonIcon(for: active.id)) {
                                 voice.stop()
-                                toggleAudio(for: current)
-                            }
-                            .font(.footnote)
-                            .disabled(voice.isListening)
-                            Button("Replay", systemImage: "arrow.counterclockwise") {
-                                voice.stop()
-                                replayAudio(for: current)
+                                toggleAudio(for: active)
                             }
                             .font(.footnote)
                             .disabled(voice.isListening)
@@ -304,12 +322,12 @@ struct Inbox: View {
                                 .font(.footnote)
                             }
                             Spacer()
-                            NavigationLink("Open", value: current)
+                            NavigationLink("Thread", value: active)
                                 .font(.footnote)
                         }
                     }
-                    .padding(.vertical, 2)
                 }
+                .padding(.vertical, 4)
             }
             if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
             Section("Recent replies") {
@@ -388,7 +406,7 @@ struct Inbox: View {
             guard canRunVoiceLoop else { return }
             while !Task.isCancelled {
                 await refresh()
-                do { try await Task.sleep(for: .seconds(4)) }
+                do { try await Task.sleep(for: .seconds(2)) }
                 catch { return }
             }
         }
@@ -1265,7 +1283,7 @@ struct Detail: View {
     @State private var typing = false
     @State private var systemDictation = false
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("pocketWalkMode") private var pocketWalkMode = false
+    @AppStorage("pocketWalkMode") private var pocketWalkMode = true
     @AppStorage("walkPlaybackMode") private var playbackMode = "full"
     @State private var lastAutoplayedSessionID: String?
     private var canRunVoiceLoop: Bool { scenePhase == .active || pocketWalkMode }

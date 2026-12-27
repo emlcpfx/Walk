@@ -85,13 +85,23 @@ enum SiriWalk {
 
 struct AskWalkIntent: AppIntent {
     static var title: LocalizedStringResource = "Ask Walk"
+    static var openAppWhenRun = true
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
     @Parameter(title: "Message", requestValueDialog: "What would you like to ask?")
     var message: String
 
-    func perform() async throws -> some IntentResult & ProvidesDialog {
-        let answer = try await SiriWalk.ask(message)
-        return .result(dialog: "\(answer)")
+    func perform() async throws -> some IntentResult {
+        if let chat = try await SiriConversation.load() {
+            let packet = ["session_id": chat.id, "message_id": chat.answer.id,
+                          "text": message, "request_id": UUID().uuidString]
+            _ = try await PhoneAPI.request(chat.base.appendingPathComponent("api/wrist"), body: packet)
+            UserDefaults.standard.set(chat.answer.id, forKey: chat.pendingKey)
+            WalkRoute.answers.open()
+        } else {
+            _ = try await LocalWalk.shared.ask(message, canNavigate: true)
+            WalkRoute.walk.open()
+        }
+        return .result()
     }
 }
 

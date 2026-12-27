@@ -475,7 +475,7 @@ actor WatchSpeechRelay {
     @Environment(\.scenePhase) private var scenePhase
     @AppStorage("useMac") private var useMac = false
     @AppStorage("walkProvider") private var provider = "codex"
-    @AppStorage("pocketWalkMode") private var pocketWalkMode = false
+    @AppStorage("pocketWalkMode") private var pocketWalkMode = true
     @AppStorage("walkEarconsEnabled") private var earconsEnabled = true
     @AppStorage("walkAutoSendPause") private var autoSendPause = false
     @AppStorage("walkPlaybackMode") private var playbackMode = "full"

@@ -76,7 +76,7 @@ struct ConversationHistory: View {
     private var speaker = AnswerSpeaker.shared
     @State private var voice = PhoneVoiceCapture()
     @Environment(\.scenePhase) private var scenePhase
-    @AppStorage("pocketWalkMode") private var pocketWalkMode = false
+    @AppStorage("pocketWalkMode") private var pocketWalkMode = true
     @AppStorage("walkPlaybackMode") private var playbackMode = "full"
     private var canRunVoiceLoop: Bool { scenePhase == .active || pocketWalkMode }
     @AccessibilityFocusState private var focusedStatus: Bool

@@ -295,10 +295,21 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
                 expires = time.monotonic() + 20
             return {"workspaces": project_order}
 
+    def _is_desktop_session(session: dict) -> bool:
+        if not session:
+            return False
+        if session["meta"].get("desktop"):
+            return True
+        return (
+            not session.get("is_subagent")
+            and session.get("provider") in ("codex", "claude")
+            and bool(session.get("external_session_id"))
+        )
+
     @app.get("/api/mobile/inbox")
     async def mobile_inbox(request: Request):
         cookie_only = getattr(request.state, "cookie_only_auth", False)
-        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1"
+        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1 OR (s.is_subagent = 0 AND s.provider IN ('codex', 'claude'))"
         with router.store.db.connection() as conn:
             answers = conn.execute(f"""
                 SELECT m.id, m.session_id, m.markdown_text AS body, m.created_at,
@@ -321,7 +332,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
     async def wrist_inbox(request: Request):
         # Keep WCSession messages within its interactive payload limit.
         cookie_only = getattr(request.state, "cookie_only_auth", False)
-        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1"
+        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1 OR (s.is_subagent = 0 AND s.provider IN ('codex', 'claude'))"
         with router.store.db.connection() as conn:
             answers = conn.execute(f"""
                 SELECT m.id, m.session_id AS session, substr(m.markdown_text,1,520) AS body,
@@ -340,7 +351,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
             raise HTTPException(404, "Answer not found")
         session = router.store.db.get_session(msg["session_id"])
         allow_desktop = bool(desktop and not getattr(request.state, "cookie_only_auth", False))
-        if not session or (session["control_method"] != "walk-app-server" and not (allow_desktop and session["meta"].get("desktop"))):
+        if not session or (session["control_method"] != "walk-app-server" and not (allow_desktop and _is_desktop_session(session))):
             raise HTTPException(403, "Walk conversations only")
         text = msg["markdown_text"]
         return {"body": text[offset:offset+3000], "next": offset+3000 if len(text)>offset+3000 else 0}
@@ -420,7 +431,8 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
             raise HTTPException(409, "Answer does not belong to this conversation")
         session = router.store.db.get_session(req.session_id)
         allow_desktop = bool(desktop and not getattr(request.state, "cookie_only_auth", False))
-        if not session or (session["control_method"] != "walk-app-server" and not (allow_desktop and session["meta"].get("desktop"))):
+        is_desktop_backed = allow_desktop and _is_desktop_session(session) and session["control_method"] != "walk-app-server"
+        if not session or (session["control_method"] != "walk-app-server" and not is_desktop_backed):
             raise HTTPException(403, "Walk conversations only")
         text = req.text.strip()
         rid = req.request_id.strip()
@@ -444,7 +456,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
                         return {"status": "accepted", "request_id": rid, "duplicate": True}
         if req.session_id in wrist_jobs or session["execution_state"] in ("running", "waiting_for_approval", "closed"):
             raise HTTPException(409, "Conversation is busy or closed")
-        if desktop and session["meta"].get("desktop") and session["provider"] == "codex":
+        if desktop and is_desktop_backed and session["provider"] == "codex":
             await asyncio.to_thread(
                 desktop.preflight_codex_turn,
                 session["external_session_id"],
@@ -454,7 +466,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
 
         async def dispatch():
             try:
-                if desktop and session["meta"].get("desktop"):
+                if desktop and is_desktop_backed:
                     await asyncio.to_thread(desktop.turn, DesktopTurn(provider=session["provider"],
                         thread=session["external_session_id"], prompt=text, request_id=rid))
                     _prewarm_latest_assistant(req.session_id)
