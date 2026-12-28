@@ -3,11 +3,31 @@ import Observation
 import SwiftUI
 import UIKit
 
+struct UnifiedConversation: Identifiable, Hashable, Sendable {
+    let id: String
+    let title: String
+    let project: String?
+    let provider: String?
+    let preview: String?
+    let updatedAt: TimeInterval
+    let rawDate: String?
+    let isUnread: Bool
+    let answer: Answer?
+    let desktopThread: PhoneAPI.DesktopThread?
+
+    var providerLabel: String? {
+        WalkProvider.displayName(provider)
+    }
+}
+
 @MainActor @Observable final class WalkFeedStore {
     private static let hiddenKey = "walkHiddenInboxAnswerIDs"
     private let speaker = AnswerSpeaker.shared
 
     var answers: [Answer] = []
+    var desktopThreads: [PhoneAPI.DesktopThread] = []
+    var catalogLoading = false
+    var openingThreadID: String?
     var hiddenAnswerIDs: Set<String> = Set(
         UserDefaults.standard.stringArray(forKey: hiddenKey) ?? []
     )
@@ -57,6 +77,85 @@ import UIKit
             }
         }
         return result
+    }
+
+    func unifiedConversations(providerFilter: String, query: String) -> [UnifiedConversation] {
+        var threadsByExternalID: [String: PhoneAPI.DesktopThread] = [:]
+        for thread in desktopThreads {
+            threadsByExternalID[thread.id.lowercased()] = thread
+        }
+        var consumedThreadIDs = Set<String>()
+        var items: [UnifiedConversation] = []
+
+        for answer in visibleConversations {
+            var matchedThread: PhoneAPI.DesktopThread?
+            if let ext = answer.externalSessionID?.lowercased(), let thread = threadsByExternalID[ext] {
+                matchedThread = thread
+                consumedThreadIDs.insert(thread.id.lowercased())
+            }
+            let answerEpoch = Self.parsedEpoch(answer.date) ?? 0
+            let updatedAt = max(answerEpoch, matchedThread?.updated ?? 0)
+            let canonicalProvider = WalkProvider.canonical(matchedThread?.provider ?? answer.provider)
+            let title = {
+                if let t = matchedThread?.title, !t.isEmpty { return t }
+                return answer.title
+            }()
+            let project: String? = {
+                if let p = matchedThread?.project, !p.isEmpty { return p }
+                return answer.project
+            }()
+            items.append(UnifiedConversation(
+                id: "session:\(answer.session)",
+                title: title,
+                project: project,
+                provider: canonicalProvider,
+                preview: answer.body,
+                updatedAt: updatedAt,
+                rawDate: answer.date,
+                isUnread: answer.listenedAt == nil,
+                answer: answer,
+                desktopThread: matchedThread
+            ))
+        }
+
+        for thread in desktopThreads {
+            guard !consumedThreadIDs.contains(thread.id.lowercased()) else { continue }
+            items.append(UnifiedConversation(
+                id: "desktop:\(thread.provider):\(thread.id)",
+                title: thread.title,
+                project: thread.project.isEmpty ? nil : thread.project,
+                provider: WalkProvider.canonical(thread.provider),
+                preview: nil,
+                updatedAt: thread.updated,
+                rawDate: nil,
+                isUnread: false,
+                answer: nil,
+                desktopThread: thread
+            ))
+        }
+
+        let canonicalFilter = WalkProvider.canonical(providerFilter)
+        let filtered = items.filter { item in
+            if let canonicalFilter, item.provider != canonicalFilter {
+                return false
+            }
+            let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedQuery.isEmpty { return true }
+            let searchable = [
+                item.title,
+                item.project ?? "",
+                item.providerLabel ?? "",
+                item.preview ?? ""
+            ].joined(separator: " ")
+            return VoiceSearch.matches(searchable, query: trimmedQuery)
+        }
+
+        return filtered.sorted { lhs, rhs in
+            if lhs.updatedAt != rhs.updatedAt {
+                return lhs.updatedAt > rhs.updatedAt
+            }
+            return lhs.title.localizedCaseInsensitiveCompare(rhs.title) == .orderedAscending
+        }
     }
 
     var activeCard: Answer? {
@@ -198,6 +297,8 @@ import UIKit
         voice.stop()
         speaker.stop()
         answers = []
+        desktopThreads = []
+        openingThreadID = nil
         autoplayQueue = []
         seenIDs = []
         hasLoadedOnce = false
@@ -206,7 +307,47 @@ import UIKit
         quickStatus = ""
         lastAutoplayedSessionID = nil
         status = ""
-        Task { await refresh() }
+        Task {
+            async let inbox: Void = refresh()
+            async let catalog: Void = refreshCatalog()
+            _ = await (inbox, catalog)
+        }
+    }
+
+    func refreshCatalog() async {
+        guard !catalogLoading else { return }
+        catalogLoading = true
+        defer { catalogLoading = false }
+        let desktop = PhoneAPI.base
+        let providers = WalkProvider.allCases.map(\.rawValue)
+        let fetched = await withTaskGroup(of: [PhoneAPI.DesktopThread].self) { group in
+            for provider in providers {
+                group.addTask {
+                    (try? await PhoneAPI.desktopThreads(provider: provider, on: desktop)) ?? []
+                }
+            }
+            var combined: [PhoneAPI.DesktopThread] = []
+            for await batch in group {
+                combined.append(contentsOf: batch)
+            }
+            return combined
+        }
+        guard desktop == PhoneAPI.base else { return }
+        desktopThreads = fetched
+    }
+
+    func openDesktopThread(_ thread: PhoneAPI.DesktopThread) async -> PhoneAPI.OpenedConversation? {
+        guard openingThreadID == nil else { return nil }
+        openingThreadID = thread.id
+        defer { openingThreadID = nil }
+        do {
+            let opened = try await PhoneAPI.openDesktopThread(provider: thread.provider, id: thread.id, on: PhoneAPI.base)
+            status = ""
+            return opened
+        } catch {
+            status = error.localizedDescription
+            return nil
+        }
     }
 
     func refresh() async {
@@ -283,7 +424,7 @@ import UIKit
     private func sessionAnnouncement(for answer: Answer) -> String? {
         defer { lastAutoplayedSessionID = answer.session }
         guard let previous = lastAutoplayedSessionID, previous != answer.session else { return nil }
-        let providerLabel = (answer.provider ?? "").capitalized
+        let providerLabel = WalkProvider.displayName(answer.provider) ?? ""
         let projectLabel = answer.project ?? answer.title
         if !providerLabel.isEmpty && !projectLabel.isEmpty {
             return "\(providerLabel) in \(projectLabel)."
@@ -370,11 +511,25 @@ import UIKit
         UserDefaults.standard.set(trimmed, forKey: Self.hiddenKey)
     }
 
+    static func parsedEpoch(_ raw: String) -> TimeInterval? {
+        PhoneAPI.MobileInboxResponse.FlexibleTimestamp.parseEpoch(raw)
+    }
+
     static func formattedTimestamp(_ raw: String) -> String {
-        if let epoch = Double(raw.trimmingCharacters(in: .whitespacesAndNewlines)) {
+        if let epoch = parsedEpoch(raw), epoch > 0 {
             let date = Date(timeIntervalSince1970: epoch)
             return date.formatted(.relative(presentation: .numeric))
         }
         return String(raw.prefix(16))
+    }
+
+    static func formattedEpoch(_ epoch: TimeInterval, fallbackRaw: String? = nil) -> String {
+        if epoch > 0 {
+            return Date(timeIntervalSince1970: epoch).formatted(.relative(presentation: .numeric))
+        }
+        if let fallbackRaw, !fallbackRaw.isEmpty {
+            return formattedTimestamp(fallbackRaw)
+        }
+        return ""
     }
 }

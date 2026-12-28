@@ -302,18 +302,18 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
             return True
         return (
             not session.get("is_subagent")
-            and session.get("provider") in ("codex", "claude")
+            and session.get("provider") in ("codex", "claude", "antigravity-desktop")
             and bool(session.get("external_session_id"))
         )
 
     @app.get("/api/mobile/inbox")
     async def mobile_inbox(request: Request):
         cookie_only = getattr(request.state, "cookie_only_auth", False)
-        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1 OR (s.is_subagent = 0 AND s.provider IN ('codex', 'claude'))"
+        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1 OR (s.is_subagent = 0 AND s.provider IN ('codex', 'claude', 'antigravity-desktop'))"
         with router.store.db.connection() as conn:
             answers = conn.execute(f"""
                 SELECT m.id, m.session_id, m.markdown_text AS body, m.created_at,
-                       s.title, s.project, s.provider, m.listened_at
+                       s.title, s.project, s.provider, s.external_session_id, m.listened_at
                 FROM messages m
                 JOIN sessions s ON m.session_id = s.id
                 JOIN (
@@ -324,7 +324,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
                 ) latest ON latest.session_id = m.session_id AND latest.max_seq = m.seq
                 WHERE m.role = 'assistant'
                   AND (s.control_method = 'walk-app-server' {desktop_clause})
-                ORDER BY m.seq DESC LIMIT 25
+                ORDER BY m.seq DESC LIMIT 50
             """).fetchall()
         return {"answers": [dict(row) for row in answers]}
 
@@ -332,7 +332,7 @@ def create_app(config: Optional[BridgeConfig] = None, *, mobile_password: Option
     async def wrist_inbox(request: Request):
         # Keep WCSession messages within its interactive payload limit (1 latest reply per session).
         cookie_only = getattr(request.state, "cookie_only_auth", False)
-        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1 OR (s.is_subagent = 0 AND s.provider IN ('codex', 'claude'))"
+        desktop_clause = "" if cookie_only else "OR json_extract(s.meta_json,'$.desktop')=1 OR (s.is_subagent = 0 AND s.provider IN ('codex', 'claude', 'antigravity-desktop'))"
         with router.store.db.connection() as conn:
             answers = conn.execute(f"""
                 SELECT m.id, m.session_id AS session, substr(m.markdown_text,1,520) AS body,

@@ -128,16 +128,86 @@ enum PhoneAPI {
         return audio
     }
 
+    struct DesktopThread: Decodable, Hashable, Identifiable, Sendable {
+        let id, title, project: String
+        let updated: TimeInterval
+        var provider: String = ""
+
+        enum CodingKeys: String, CodingKey {
+            case id, title, project, updated
+        }
+    }
+
+    struct OpenedConversation: Decodable, Hashable, Sendable {
+        let session, thread: String
+        let title: String?
+        var provider: String? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case session, thread, title
+        }
+    }
+
+    static func desktopThreads(provider: String, on desktop: URL = base) async throws -> [DesktopThread] {
+        let url = desktop.appendingPathComponent("api/desktop/\(provider)")
+        let data = try await request(url, timeout: 60)
+        var rows = try JSONDecoder().decode([DesktopThread].self, from: data)
+        for index in rows.indices {
+            rows[index].provider = provider
+        }
+        return rows
+    }
+
+    static func openDesktopThread(provider: String, id: String, on desktop: URL = base) async throws -> OpenedConversation {
+        let url = desktop.appendingPathComponent("api/desktop/\(provider)").appendingPathComponent(id)
+        let data = try await request(url, timeout: 60)
+        var opened = try JSONDecoder().decode(OpenedConversation.self, from: data)
+        opened.provider = provider
+        return opened
+    }
+
     struct MobileInboxResponse: Decodable {
+        struct FlexibleTimestamp: Decodable {
+            let raw: String
+            let epoch: Double?
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if let number = try? container.decode(Double.self) {
+                    self.raw = String(Int(number))
+                    self.epoch = number
+                } else if let text = try? container.decode(String.self) {
+                    self.raw = text
+                    self.epoch = Self.parseEpoch(text)
+                } else {
+                    self.raw = ""
+                    self.epoch = nil
+                }
+            }
+
+            static func parseEpoch(_ text: String) -> Double? {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if let number = Double(trimmed) { return number }
+                let isoFrac = ISO8601DateFormatter()
+                isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+                if let date = isoFrac.date(from: trimmed) { return date.timeIntervalSince1970 }
+                let iso = ISO8601DateFormatter()
+                iso.formatOptions = [.withInternetDateTime]
+                if let date = iso.date(from: trimmed) { return date.timeIntervalSince1970 }
+                return nil
+            }
+        }
+
         struct Row: Decodable {
             let id: String
             let session_id: String
             let body: String
-            let created_at: Double
+            let created_at: FlexibleTimestamp
             let title: String
             let project: String?
             let provider: String?
-            let listened_at: Double?
+            let external_session_id: String?
+            let listened_at: FlexibleTimestamp?
         }
         let answers: [Row]
     }
@@ -152,10 +222,11 @@ enum PhoneAPI {
                 session: $0.session_id,
                 body: $0.body,
                 title: $0.title,
-                date: String(Int($0.created_at)),
+                date: $0.created_at.raw,
                 project: $0.project,
                 provider: $0.provider,
-                listenedAt: $0.listened_at
+                externalSessionID: $0.external_session_id,
+                listenedAt: $0.listened_at?.epoch
             )
         }
     }

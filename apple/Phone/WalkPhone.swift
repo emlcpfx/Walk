@@ -58,7 +58,7 @@ import SwiftUI
                     print("Walk check mac=\(PhoneAPI.base != PhoneAPI.windows) answers=\(answers.count)")
                     for name in ["codex", "claude", "antigravity-desktop"] {
                         let response = try await PhoneAPI.request(PhoneAPI.base.appendingPathComponent("api/desktop/\(name)"))
-                        let rows = try JSONDecoder().decode([DesktopList.ThreadRow].self, from: response)
+                        let rows = try JSONDecoder().decode([PhoneAPI.DesktopThread].self, from: response)
                         print("Walk check \(name) count=\(rows.count)")
                     }
                 } catch { print("Walk check error \((error as NSError).domain) \((error as NSError).code)") }
@@ -192,7 +192,7 @@ import SwiftUI
                 }
                 .onChange(of: requestedRoute, initial: true) { _, value in
                     guard let route = WalkRoute(rawValue: value) else { return }
-                    sheet = route == .answers ? nil : route
+                    sheet = (route == .answers || route == .conversations) ? nil : route
                     requestedRoute = ""
                 }
                 .toolbar {
@@ -218,12 +218,17 @@ import SwiftUI
                         }
                     }
                 }
-                .sheet(item: $sheet, onDismiss: { Task { await feed.refresh() } }) { route in
+                .sheet(item: $sheet, onDismiss: {
+                    Task {
+                        async let inbox: Void = feed.refresh()
+                        async let catalog: Void = feed.refreshCatalog()
+                        _ = await (inbox, catalog)
+                    }
+                }) { route in
                     switch route {
                     case .walk: LocalWalkView()
-                    case .conversations: DesktopList()
                     case .project: NewConversation()
-                    case .answers: EmptyView()
+                    case .answers, .conversations: EmptyView()
                     case .recent: RecentWalkConversation()
                     }
                 }
@@ -242,13 +247,6 @@ import SwiftUI
         }
         .buttonStyle(.borderedProminent)
         .frame(minHeight: 44)
-        Button("Conversations", systemImage: "bubble.left.and.bubble.right") {
-            AnswerSpeaker.shared.stop()
-            sheet = .conversations
-        }
-        .buttonStyle(.bordered)
-        .frame(minHeight: 44)
-        .disabled((editingBridge || editingPassword) && !useMac)
         Button("New Chat", systemImage: "square.and.pencil") {
             AnswerSpeaker.shared.stop()
             sheet = .project

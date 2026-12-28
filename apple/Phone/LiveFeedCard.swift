@@ -99,8 +99,8 @@ struct LiveFeedCard: View {
 
             if let active {
                 HStack(spacing: 8) {
-                    if let provider = active.provider, !provider.isEmpty {
-                        Text(provider.capitalized)
+                    if let providerLabel = WalkProvider.displayName(active.provider) {
+                        Text(providerLabel)
                             .font(.caption.bold())
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)

@@ -24,7 +24,7 @@ struct NewConversation: View {
     @State private var sessionID: String?
     @State private var requestID = UUID().uuidString
     @State private var voiceCapture = PhoneVoiceCapture()
-    @State private var opened: DesktopList.Opened?
+    @State private var opened: PhoneAPI.OpenedConversation?
 
     var body: some View {
         NavigationStack {
@@ -125,7 +125,7 @@ struct NewConversation: View {
                 let data = try await PhoneAPI.request(PhoneAPI.base.appendingPathComponent("api/desktop/turn"),
                     body: ["provider": provider, "project": project, "prompt": prompt, "request_id": requestID], timeout: 330)
                 UserDefaults.standard.set(project, forKey: lastKey)
-                opened = try JSONDecoder().decode(DesktopList.Opened.self, from: data)
+                opened = try JSONDecoder().decode(PhoneAPI.OpenedConversation.self, from: data)
                 return
             }
             let endpoint = PhoneAPI.base.appendingPathComponent("api/direct/sessions")
@@ -139,7 +139,7 @@ struct NewConversation: View {
             _ = try await PhoneAPI.request(endpoint.appendingPathComponent(id).appendingPathComponent("turns"),
                                            body: ["prompt": prompt, "request_id": requestID], timeout: 300)
             UserDefaults.standard.set(project, forKey: lastKey)
-            opened = DesktopList.Opened(session: id, thread: "", title: "Conversation")
+            opened = PhoneAPI.OpenedConversation(session: id, thread: "", title: "Conversation")
         } catch {
             status = error.localizedDescription + " Your prompt is saved here — tap Send to retry."
         }

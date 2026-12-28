@@ -43,3 +43,28 @@ def test_mobile_pairing_and_pinned_watch_reply(isolated_config, monkeypatch):
         assert finished.wait(2)
         assert sent == [(a["id"],"hello","test")]
         assert router.store.active_session_id == b["id"]
+
+
+def test_mobile_inbox_includes_antigravity_desktop_and_external_id(isolated_config):
+    cfg = replace(isolated_config, mobile_only=True)
+    app = create_app(cfg, mobile_password="local-test-only", pairing_key="one-time")
+    db = app.state.router.store.db
+    agy = db.create_session(
+        provider="antigravity-desktop",
+        source="discovered",
+        title="Audit Repo",
+        project="tracker",
+        external_session_id="11111111-1111-4111-8111-111111111111",
+    )
+    msg = db.append_message(session_id=agy["id"], role="assistant", markdown_text="Antigravity reply")
+    with TestClient(app, base_url="https://testserver") as client:
+        client.auth = ("walk", "local-test-only")
+        inbox = client.get("/api/mobile/inbox").json()["answers"]
+        assert len(inbox) == 1
+        assert inbox[0]["id"] == msg["id"]
+        assert inbox[0]["provider"] == "antigravity-desktop"
+        assert inbox[0]["external_session_id"] == "11111111-1111-4111-8111-111111111111"
+        wrist = client.get("/api/wrist").json()
+        assert len(wrist) == 1
+        assert wrist[0]["session"] == agy["id"]
+        assert client.get("/api/wrist/" + msg["id"]).json()["body"] == "Antigravity reply"
